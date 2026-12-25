@@ -1,5 +1,7 @@
-import { Coverage, Steady, cameraDirection, encodeWav, frontCameraDirection, isBlurred, parseHeight, takeProblem } from "./logic.js";
+import { Coverage, FACE_STEPS, Steady, cameraDirection, encodeWav, framing, headAngles, headHint, inPosition, isBlurred, makesFace, parseHeight, takeProblem } from "./logic.js";
+import { guideHead } from "./guide.js";
 import { music } from "./music.js";
+import { tracker } from "./tracker.js";
 
 const CONSENT_VERSION = "1";
 const CONSENT_TEXT = "I agree to be scanned and recorded by the person named as creator, for characters in the games described below. I chose which parts I agree to: my body, my face, recordings of my voice, and an AI voice made from those recordings. Nothing I left off may be used. I can change my mind later by telling the creator, who will then delete my files and stop making anything new from them. My files must not be sold, posted publicly, or used to make me appear to say or do something outside those games without asking me again.";
@@ -17,11 +19,6 @@ const PORTRAITS = [
   ["right", "Whole body, their right side toward you"], ["front_left", "Whole body, between front and their left"],
   ["front_right", "Whole body, between front and their right"], ["face_front", "Head and neck, facing you"],
   ["face_left", "Head and neck, their left profile"], ["face_right", "Head and neck, their right profile"],
-];
-
-const SELF_PORTRAITS = [
-  ["face_front", "Look straight at the phone"], ["face_left", "Turn your head to your right, so the phone sees your left side"],
-  ["face_right", "Turn your head to your left, so the phone sees your right side"],
 ];
 
 // ---------- small helpers ----------
@@ -59,6 +56,7 @@ function menu(...kids) {
 }
 
 function render(kids) {
+  atHome = false;
   leave();
   leave = () => {};
   app.replaceChildren(...kids.flat().filter((x) => x != null && x !== false));
@@ -178,10 +176,22 @@ let script;
 /** Who invited this person to scan themselves, from the link they opened. See invite.js. */
 let invite = null;
 
+let updated = false, atHome = false;
+if (PHONE) {
+  navigator.serviceWorker?.addEventListener("message", (e) => {
+    if (e.data !== "updated") return;
+    e.ports[0]?.postMessage("ok");
+    updated = true;
+    if (atHome) location.reload(); // Otherwise at the next visit to the first screen, so nothing typed or scanned is lost.
+  });
+  navigator.serviceWorker?.startMessages();
+}
+
 const home = attempt(async () => {
+  if (updated) return location.reload();
   const start = await api("GET", "start");
   script = start.script;
-  if (invite) return welcome(start.people);
+  if (invite) { welcome(start.people); atHome = true; return; }
   const label = () => `Music ${music.on ? "on" : "off"}`;
   menu(
     h("header", { class: "brand" }, logo(),
@@ -198,6 +208,7 @@ const home = attempt(async () => {
       h("span", {}, p.name, h("small", {}, PHONE ? (p.finished ? "Saved to a file" : "Only on this phone, not saved to a file yet") : p.finished ? "Finished" : "In progress")), "›")),
     h("button", { class: "wide quiet", onclick: (e) => { music.toggle(); e.target.textContent = label(); } }, label()),
   );
+  atHome = true;
 });
 
 /** What an invited person sees. */
@@ -322,16 +333,17 @@ function consent(self) {
 const person = attempt(async (id) => {
   const s = await api("GET", `people/${id}`);
   const yes = s.scopes;
-  const portraits = s.self ? SELF_PORTRAITS.filter(() => yes.face_likeness) : PORTRAITS.filter(([p]) => (p.startsWith("face_") ? yes.face_likeness : yes.body_likeness && (yes.face_likeness || p === "back")));
+  const portraits = PORTRAITS.filter(([p]) => (p.startsWith("face_") ? yes.face_likeness : yes.body_likeness && (yes.face_likeness || p === "back")));
   const row = (n, title, note, ok, go) => h("button", { class: `item module m${n}`, disabled: !ok, onclick: go },
-    h("b", {}, `0${s.self ? n - 1 : n}`), h("span", {}, title, h("small", {}, ok ? note : s.self ? "You left this off" : "They did not agree to this")), "›");
+    h("b", {}, `0${s.self ? Math.max(1, n - 2) : n}`), h("span", {}, title, h("small", {}, ok ? note : s.self ? "You left this off" : "They did not agree to this")), "›");
   const count = (k) => s.done[k].length;
   menu(
     h("h1", {}, s.name),
     s.self ? null : row(1, "Body scan", `${count("body")} of about 72 photos`, yes.body_likeness, () => orbit(s, "body")),
-    row(2, "Head scan", `${count("head")} of about ${s.self ? 33 : 45} photos`, yes.face_likeness, () => orbit(s, "head")),
-    row(3, "Portraits", `${count("portraits")} of ${portraits.length} photos`, portraits.length > 0, () => poses(s, "portraits", portraits)),
-    row(4, "Expressions", `${new Set(s.done.expressions.map((f) => f.pass)).size} of ${EXPRESSIONS.length} faces`, yes.face_likeness, () => poses(s, "expressions", EXPRESSIONS)),
+    s.self ? row(2, "Face scan", `${new Set(s.done.head.filter((f) => f.pass === "turn").map((f) => f.bin)).size} of ${FACE_STEPS.length} positions`, yes.face_likeness, () => guided(s, "head"))
+      : row(2, "Head scan", `${count("head")} of about 45 photos`, yes.face_likeness, () => orbit(s, "head")),
+    s.self ? null : row(3, "Portraits", `${count("portraits")} of ${portraits.length} photos`, portraits.length > 0, () => poses(s, "portraits", portraits)),
+    row(4, "Expressions", `${new Set(s.done.expressions.map((f) => f.pass)).size} of ${EXPRESSIONS.length} faces`, yes.face_likeness, () => (s.self ? guided(s, "expressions") : poses(s, "expressions", EXPRESSIONS))),
     row(5, "Voice script", `${Object.keys(s.voice.takes).length} of ${script.lines.length} lines`, yes.voice_recording, () => voiceScreen(s)),
     h("button", {
       class: "go wide", onclick: attempt(async (e) => {
@@ -453,22 +465,48 @@ const camera = {
   },
 };
 
-/** Short beeps, for when you can't see the screen. Never used while recording. */
-const tick = {
+/** Sounds and spoken directions, for when you can't see the screen. Never used while recording. */
+const cue = {
   context: null,
-  open() { this.context ??= new AudioContext(); this.context.resume().catch(() => {}); },
-  play(times) {
+  open() {
+    // Without this, an iPhone switched to silent plays nothing.
+    try { if (navigator.audioSession) navigator.audioSession.type = "playback"; } catch { /* Older Safari. */ }
+    this.context ??= new AudioContext();
+    this.context.resume().catch(() => {});
+  },
+  notes(list, level = 0.3) {
     if (!this.context) return;
-    for (let i = 0; i < times; i += 1) {
-      const at = this.context.currentTime + i * 0.14, o = new OscillatorNode(this.context, { frequency: 1320 }), g = new GainNode(this.context, { gain: 0 });
-      g.gain.setValueAtTime(0.25, at);
-      g.gain.exponentialRampToValueAtTime(0.001, at + 0.1);
-      o.connect(g).connect(this.context.destination);
-      o.start(at);
-      o.stop(at + 0.11);
+    for (const [note, after, length] of list) {
+      const at = this.context.currentTime + after, g = new GainNode(this.context, { gain: 0 });
+      g.gain.setValueAtTime(0.0001, at);
+      g.gain.exponentialRampToValueAtTime(level, at + 0.008);
+      g.gain.exponentialRampToValueAtTime(0.0001, at + length);
+      g.connect(this.context.destination);
+      for (const [times, loud] of [[1, 1], [2, 0.25]]) {
+        const o = new OscillatorNode(this.context, { frequency: 440 * 2 ** ((note - 69) / 12) * times });
+        o.connect(new GainNode(this.context, { gain: loud })).connect(g);
+        o.start(at);
+        o.stop(at + length);
+      }
     }
   },
-  close() { this.context?.close().catch(() => {}); this.context = null; },
+  took() { this.notes([[81, 0, 0.16], [88, 0.09, 0.32]]); },
+  finished() { this.notes([[74, 0, 0.3], [78, 0.12, 0.3], [81, 0.24, 0.3], [86, 0.36, 0.9]]); },
+  /** Only voices stored on the device. Some browsers have others that send the text to a server. */
+  say(text) {
+    const voice = globalThis.speechSynthesis?.getVoices().filter((v) => v.localService && v.lang.startsWith("en")).sort((a, b) => b.default - a.default)[0];
+    if (!voice) return;
+    speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(text);
+    Object.assign(u, { voice, lang: voice.lang });
+    speechSynthesis.speak(u);
+  },
+  close() {
+    globalThis.speechSynthesis?.cancel();
+    this.context?.close().catch(() => {});
+    this.context = null;
+    try { if (navigator.audioSession) navigator.audioSession.type = "auto"; } catch { /* Older Safari. */ }
+  },
 };
 
 /** A button that opens the iPhone's own camera or photo library. It always gives full-quality pictures. */
@@ -487,7 +525,7 @@ const lowQuality = (size) => (size[0] * size[1] < 6e6
 
 function orbit(s, section) {
   const body = section === "body";
-  const cover = body ? Coverage.body() : s.self ? Coverage.selfie() : Coverage.head();
+  const cover = body ? Coverage.body() : Coverage.head();
   const steady = new Steady();
   const sharp = s.done[section].map((f) => f.sharpness);
   let saved = s.done[section].length, running = false, shooting = false, isSteady = false, now = null, sensors = false, closed = false;
@@ -523,7 +561,7 @@ function orbit(s, section) {
   const onTurn = (e) => {
     if (e.alpha == null) return;
     sensors = true;
-    now = (s.self ? frontCameraDirection : cameraDirection)(e.alpha, e.beta, e.gamma);
+    now = cameraDirection(e.alpha, e.beta, e.gamma);
     if (running) step();
     else drawDial(dial, cover, now);
   };
@@ -533,7 +571,6 @@ function orbit(s, section) {
   };
 
   async function begin() {
-    tick.open();
     // Safari only asks for motion access straight after a tap.
     if (typeof DeviceMotionEvent !== "undefined" && DeviceMotionEvent.requestPermission) {
       const answer = await DeviceMotionEvent.requestPermission();
@@ -567,7 +604,6 @@ function orbit(s, section) {
       const blob = await camera.shoot();
       stage.classList.add("flash");
       setTimeout(() => stage.classList.remove("flash"), 90);
-      if (s.self) tick.play(cell && cover.ringCount(cell.ring) >= cover.bins ? 3 : 1);
       send(blob, {
         pass: cell ? cover.rings[cell.ring].name : "free", bin: cell?.bin, heading_deg: where?.heading, elevation_deg: where?.elevation,
         timestamp_s: performance.now() / 1000, white_balance_locked: camera.whiteBalanceLocked,
@@ -584,7 +620,7 @@ function orbit(s, section) {
     const cell = cover.cell(now.heading, now.elevation);
     drawDial(dial, cover, now);
     if (cover.done) { stop(); say.textContent = "All angles done"; return; }
-    if (!cell) say.textContent = s.self ? "Far enough. Come back toward the middle" : "Too high or too low";
+    if (!cell) say.textContent = "Too high or too low";
     else if (cover.has(cell)) say.textContent = hint(cell);
     else if (shooting) say.textContent = "Hold still";
     else if (isSteady) { say.textContent = "Hold still"; shoot(cell); }
@@ -592,12 +628,7 @@ function orbit(s, section) {
   }
 
   function hint(cell) {
-    if (s.self) {
-      if (cover.ringCount(cell.ring) < cover.bins) return "Got it. Move a little to the side, then stop";
-      const left = cover.rings.findIndex((_, i) => cover.ringCount(i) < cover.bins);
-      return ["Now hold it low, looking up at you", "Now hold it level with your eyes", "Now hold it high, looking down at you"][left];
-    }
-    if (cover.ringCount(cell.ring) < cover.bins) return "Got it. Small step sideways, then stop";
+    if (cover.ringCount(cell.ring) < cover.bins) return "Got it. One small step to your right, then stop";
     const next = cover.rings.findIndex((_, i) => cover.ringCount(i) < cover.bins);
     return next > cell.ring ? "This circle is done. Raise the phone, point it down at them" : "This circle is done. Lower the phone, point it up at them";
   }
@@ -608,12 +639,10 @@ function orbit(s, section) {
     h("h1", {}, body ? "Body scan" : "Head scan"),
     h("p", { class: "dim" }, body
       ? "They stand frozen: feet shoulder width apart, arms out about 45 degrees, fingers slightly spread. You circle them about 2 m away, with the circle on their belly button. Go around three times: knee height, chest height, then above their head pointing down. Try to finish in 90 seconds."
-      : s.self ? "Hold the phone at arm's length, upright, and keep your head completely still. Eyes open, mouth closed. Move only the phone: from straight ahead, sweep slowly to one side, back, and to the other side, as far as you can reach. Stop after each small step. It beeps for every photo, and three times when a sweep is complete. Do it level, then from low, then from high."
       : "They sit frozen and look at one spot. You circle about 50 cm away, with the circle on their nose. Go around three times: from below, level, then from above."),
     stage, info, warn, main, manual,
-    s.self ? null : picker("Use photos from the iPhone Camera app", { many: true }, (files) => files.forEach((f) => send(f, { pass: "free" }, null))),
-    h("p", { class: "dim" }, s.self ? "Soft, even light on your face. No glasses, hats or headphones. If you can't reach every angle, tap Stop and go Back. What you have is saved."
-      : "Room tips: soft light, no flash, posters or furniture in view, no mirrors. Fitted clothes with a pattern work best. Plain black and shiny clothes fail."),
+    picker("Use photos from the iPhone Camera app", { many: true }, (files) => files.forEach((f) => send(f, { pass: "free" }, null))),
+    h("p", { class: "dim" }, "Room tips: soft light, no flash, posters or furniture in view, no mirrors. Fitted clothes with a pattern work best. Plain black and shiny clothes fail."),
     saved ? h("button", {
       class: "wide", onclick: attempt(async () => {
         if (!await ask("Delete these photos and start over?", "Delete them")) return;
@@ -631,14 +660,13 @@ function orbit(s, section) {
     removeEventListener("devicemotion", onMove);
     outbox.listeners.delete(refresh);
     camera.close();
-    tick.close();
     keepAwake(false);
   };
   refresh();
-  camera.open(video, s.self).then(() => {
+  camera.open(video).then(() => {
     if (closed) return camera.close();
     main.disabled = false;
-    say.textContent = s.self ? "Look straight at the phone, then tap Start" : "Tap Start, then take the first photo from the front";
+    say.textContent = "Tap Start, then take the first photo from the front";
   }).catch((e) => { say.textContent = e.name === "NotAllowedError" ? "Camera access was refused. Reload the page and tap Allow." : e.message; });
 }
 
@@ -646,12 +674,12 @@ function drawDial(canvas, cover, now) {
   const g = canvas.getContext("2d");
   g.clearRect(0, 0, 260, 260);
   const here = now && cover.cell(now.heading, now.elevation);
-  const step = cover.arc < 360 ? cover.arc * Math.PI / 180 / (cover.bins - 1) : 2 * Math.PI / cover.bins, first = cover.arc < 360 ? (cover.bins - 1) / 2 : 0;
+  const step = 2 * Math.PI / cover.bins;
   const band = 120 / (cover.rings.length + 1);
   cover.rings.forEach((_, ring) => {
     for (let bin = 0; bin < cover.bins; bin += 1) {
       g.beginPath();
-      g.arc(130, 130, band * (ring + 1.5), step * (bin - first - 0.44) - Math.PI / 2, step * (bin - first + 0.44) - Math.PI / 2);
+      g.arc(130, 130, band * (ring + 1.5), step * (bin - 0.44) - Math.PI / 2, step * (bin + 0.44) - Math.PI / 2);
       g.lineWidth = band * 0.75;
       g.strokeStyle = here && here.ring === ring && here.bin === bin ? "#ffb52e" : cover.has({ ring, bin }) ? "#3df0a0" : "#ffffff66";
       g.stroke();
@@ -689,13 +717,7 @@ function poses(s, section, list) {
       if (busy) return;
       busy = true;
       try {
-        if (s.self) { // Time to get into position: some of these are taken facing away from the screen.
-          tick.open();
-          for (let n = 3; n > 0 && !closed; n -= 1) { take.textContent = `${n}`; tick.play(1); await new Promise((r) => setTimeout(r, 1000)); }
-          if (closed) return;
-        }
         send(await camera.shoot());
-        if (s.self) tick.play(3);
       } finally { busy = false; }
     }),
   }, "Take photo");
@@ -704,16 +726,253 @@ function poses(s, section, list) {
   show(
     h("h1", {}, section === "portraits" ? "Portraits" : "Expressions"),
     h("p", { class: "dim" }, section === "portraits"
-      ? s.self ? "Stand the phone upright on something at eye level, about 1 m away. Too close bends proportions. Each photo has a 3 second countdown, and three beeps mean it's taken." : "Step back: about 2.5 m for whole body, 1 m for the head. Too close bends proportions."
+      ? "Step back: about 2.5 m for whole body, 1 m for the head. Too close bends proportions."
       : "Fill most of the frame with the head from about 60 cm. Keep the head in the same place for all of them."),
-    stage, info, warn, take, s.self ? null : picker("Take it with the iPhone Camera", {}, (files) => files.forEach(send)),
+    stage, info, warn, take, picker("Take it with the iPhone Camera", {}, (files) => files.forEach(send)),
     h("div", { class: "row" }, h("button", { onclick: move(-1) }, "Previous"), h("button", { onclick: move(1) }, "Next")),
     h("button", { class: "wide", onclick: attempt(async () => { await outbox.empty(); await person(s.id); }) }, "Back"),
   );
-  leave = () => { closed = true; outbox.listeners.delete(refresh); camera.close(); tick.close(); };
+  leave = () => { closed = true; outbox.listeners.delete(refresh); camera.close(); };
   refresh();
-  camera.open(video, s.self).then(() => { if (closed) camera.close(); else take.disabled = false; })
+  camera.open(video).then(() => { if (closed) camera.close(); else take.disabled = false; })
     .catch((e) => toast(e.name === "NotAllowedError" ? "Camera access was refused. Reload the page and tap Allow." : e.message));
+}
+
+// ---------- scanning your own face ----------
+
+/** A 3D head shows each move, the tracker watches for it, and the photo takes itself. */
+function guided(s, section) {
+  const faces = section === "expressions";
+  const steps = faces ? EXPRESSIONS.map(([id, say]) => ({ id, say, yaw: 0, pitch: 0 })) : FACE_STEPS;
+  const got = new Set(faces ? s.done.expressions.map((f) => f.pass) : s.done.head.filter((f) => f.pass === "turn").map((f) => steps[f.bin]?.id));
+  const sharp = s.done[section].map((f) => f.sharpness);
+  let landmarker = null, running = false, closed = false, shooting = false, spoken = "", frame = 0;
+  let live = null, last = null, lostAt = 0, base = null, rest = null, stillSince = 0, stepSince = 0, shown = { yaw: 0, pitch: 0 }, tookAt = -1e9, dark = false, checkedLight = 0, placed = false;
+
+  const video = h("video", { muted: true, playsInline: true, autoplay: true });
+  const model = h("canvas", { class: "guide", "aria-hidden": "true" }), ring = h("canvas", { class: "ring", width: 520, height: 520, "aria-hidden": "true" });
+  const arrow = h("div", { class: "arrow", "aria-hidden": "true" }), say = h("div", { class: "order", role: "status" }, "Getting ready");
+  const stage = h("div", { class: "face" }, h("div", { class: "shape" }, model, arrow), say, h("div", { class: "mirrorbox" }, h("div", { class: "lens" }, video), ring));
+  const info = h("p", { class: "dim" }), warn = h("p", { class: "bad" });
+  const main = h("button", { class: "go wide", disabled: true, onclick: attempt(async () => (running ? stop() : begin())) }, "Start");
+  const skip = h("button", { class: "wide", hidden: true, onclick: () => { const c = current(); if (c) { steps.push(...steps.splice(steps.indexOf(c), 1)); next(); } } }, "Skip this one for now");
+  const guide = guideHead(model);
+  // The order can change with Skip, but a photo's number always means the same position.
+  const numbers = new Map(steps.map((x, i) => [x.id, i]));
+
+  const current = () => steps.find((x) => !got.has(x.id));
+  const refresh = () => { info.textContent = `${got.size} of ${steps.length} done`; };
+
+  function begin() {
+    cue.open();
+    keepAwake(true);
+    running = true;
+    skip.hidden = false;
+    main.textContent = "Pause";
+    spoken = "";
+    next();
+  }
+
+  function stop() {
+    running = false;
+    keepAwake(false);
+    skip.hidden = true;
+    main.textContent = got.size ? "Continue" : "Start";
+    say.textContent = "Paused";
+  }
+
+  function next() {
+    const step = current();
+    stepSince = performance.now();
+    stillSince = 0;
+    refresh();
+    if (!step) return finish();
+    if (step.say !== spoken) { spoken = step.say; cue.say(step.say); }
+  }
+
+  function finish() {
+    stop();
+    cue.finished();
+    say.textContent = "All done";
+    main.textContent = faces ? "Back to the list" : "Next: expressions";
+    main.onclick = null;
+    main.replaceWith(h("button", { class: "go wide", onclick: attempt(async () => { await outbox.empty(); const fresh = await api("GET", `people/${s.id}`); return faces ? person(s.id) : guided(fresh, "expressions"); }) }, main.textContent));
+  }
+
+  async function shoot(step) {
+    shooting = true;
+    const pose = live ?? last;
+    try {
+      const blob = await camera.shoot();
+      if (closed) return;
+      cue.took();
+      tookAt = performance.now();
+      got.add(step.id);
+      outbox.add({
+        path: `people/${s.id}/photo/${section}`, blob,
+        info: {
+          pass: faces ? step.id : "turn", bin: faces ? null : numbers.get(step.id), timestamp_s: tookAt / 1000,
+          head_pose: pose && { yaw_deg: pose.yaw, pitch_deg: pose.pitch, roll_deg: pose.roll, matrix: pose.matrix, exact: !!live && !step.profile },
+        },
+        async done(r) {
+          warn.textContent = r.size[0] * r.size[1] < 6e6 ? `This browser only gives ${megapixels(r.size)} megapixel photos, so fine skin detail will be limited. Keep going.` : "";
+          if (!faces && isBlurred(r.sharpness, sharp)) {
+            await api("DELETE", `people/${s.id}/photo/${section}/${r.id}`);
+            got.delete(step.id);
+            refresh();
+          } else sharp.push(r.sharpness);
+        },
+        failed() { got.delete(step.id); refresh(); },
+      });
+    } catch (e) { toast(e.message); } finally { shooting = false; }
+    if (!closed && running) next();
+  }
+
+  /** Decides from the latest look at the face whether to take a photo and what to say. */
+  function judge(now, face) {
+    const step = current(), waited = now - stepSince;
+    if (!step) return null;
+    if (!landmarker) { // No tracker on this device: a slow, spoken countdown instead.
+      const left = Math.ceil((4500 - waited) / 1000);
+      if (left <= 0) shoot(step);
+      return { text: `${step.say}${step.profile ? ", all the way to the side" : ""}. Photo in ${Math.max(1, left)}`, arrow: null };
+    }
+    if (dark) return { text: "Too dark. Face a window or a lamp", arrow: null };
+    if (!live) {
+      // Sideways, the tracker loses the face. That is the signal that the turn is complete.
+      if (step.profile && last && last.yaw * Math.sign(step.yaw) > 38 && now - lostAt < 6000) {
+        if (now - lostAt > 900) shoot(step);
+        return { text: "Hold still", arrow: null };
+      }
+      return { text: last && Math.abs(last.yaw) > 38 ? "Turn back toward the phone" : "Put your face in the oval", arrow: null };
+    }
+    const problem = Math.abs(live.yaw) < 35 ? framing(face, live.distance) : null;
+    placed = !problem;
+    if (problem) { stillSince = 0; return { text: problem, arrow: null }; }
+    const still = now - stillSince;
+    if (faces) {
+      if (!inPosition({ yaw: 0, pitch: 0 }, live)) return { text: "Look straight at the phone", arrow: null };
+      const made = makesFace(step.id, face.shapes, rest);
+      if (step.id === "neutral" && made) rest = face.shapes;
+      const left = Math.ceil(((made === null ? 4500 : 9000) - waited) / 1000);
+      if (stillSince && ((made && still > 600 && waited > 1200) || left <= 0)) { shoot(step); return { text: "Hold it", arrow: null }; }
+      return { text: made ? "Hold it" : left <= 3 ? `${step.say}. Photo in ${Math.max(1, left)}` : step.say, arrow: null };
+    }
+    if (step.profile) {
+      if (Math.abs(live.yaw) > 72 && still > 400 && stillSince) { shoot(step); return { text: "Hold still", arrow: null }; }
+      return headHint(step, live);
+    }
+    // Any position still missing counts, not only the one being shown.
+    const hit = steps.find((x) => !got.has(x.id) && !x.profile && inPosition(x, live));
+    if (hit && stillSince && still > 260) { shoot(hit); return { text: "Hold still", arrow: null }; }
+    return headHint(step, live);
+  }
+
+  function loop() {
+    if (closed) return;
+    frame = requestAnimationFrame(loop);
+    const now = performance.now(), step = current();
+    let order = null;
+    if (running && !shooting && video.readyState >= 2) {
+      let face = null;
+      if (landmarker) {
+        try { face = tracker.look(landmarker, video, now); } catch { landmarker = null; stepSince = now; }
+        if (now - checkedLight > 1000) { checkedLight = now; dark = tooDark(video); }
+        if (face) {
+          const raw = headAngles(face.matrix);
+          // Phones are held a bit low or tilted. The first look straight ahead becomes the middle.
+          if (!base && Math.abs(raw.yaw) < 14 && Math.abs(raw.pitch) < 25 && !framing(face, raw.distance)) base = { yaw: raw.yaw, pitch: raw.pitch };
+          const a = { ...raw, yaw: raw.yaw - (base?.yaw ?? 0), pitch: raw.pitch - (base?.pitch ?? 0), matrix: face.matrix, time: now };
+          const speed = live ? Math.hypot(a.yaw - live.yaw, a.pitch - live.pitch) / Math.max(0.01, (now - live.time) / 1000) : 999;
+          if (speed > 30) stillSince = 0;
+          else stillSince ||= now;
+          live = last = a;
+        } else {
+          if (live) lostAt = now;
+          live = null;
+          stillSince = 0;
+        }
+      }
+      order = judge(now, face);
+    }
+    if (order) {
+      say.textContent = order.text;
+      arrow.className = `arrow ${order.arrow ?? ""}`;
+    } else if (!running) arrow.className = "arrow";
+    // The guide head repeats the move from where the person is now to where they should be.
+    const green = now - tookAt < 450;
+    if (step) {
+      const from = running && live && !step.profile ? live : step.profile ? { yaw: step.yaw * 0.6, pitch: 0 } : { yaw: 0, pitch: 0 };
+      const t = Math.min(1, ((now - stepSince) % 2400) / 1100), ease = t * t * (3 - 2 * t);
+      const goal = { yaw: from.yaw + (step.yaw - from.yaw) * ease, pitch: from.pitch + (step.pitch - from.pitch) * ease };
+      for (const k of ["yaw", "pitch"]) shown[k] += (goal[k] - shown[k]) * 0.25;
+      guide.draw({ ...shown, expression: faces ? step.id : null, amount: faces ? ease : 0, done: green });
+    } else guide.draw({ done: true });
+    stage.classList.toggle("took", green);
+    drawRing(ring, got.size / steps.length, green, live && Math.abs(live.yaw) < 35 ? placed : null);
+  }
+
+  show(
+    h("h1", {}, faces ? "Expressions" : "Face scan"),
+    stage, info, warn, main, skip,
+    h("p", { class: "dim" }, faces
+      ? "Copy the 3D head and hold it. The photo takes itself and you hear a chime."
+      : "Stand the phone up at eye level, or hold it still, a bit more than a foot (35 cm) away. Move only your head and copy the 3D head. Each photo takes itself: you hear a chime and the circle flashes green. No glasses or hats, hair off your face, mouth closed."),
+    got.size ? h("button", {
+      class: "wide", onclick: attempt(async () => {
+        if (!await ask("Delete these photos and start over?", "Delete them")) return;
+        await outbox.empty();
+        await api("DELETE", `people/${s.id}/photo/${section}/all`);
+        guided(await api("GET", `people/${s.id}`), section);
+      }),
+    }, "Delete these photos and start over") : null,
+    h("button", { class: "wide", onclick: attempt(async () => { await outbox.empty(); await person(s.id); }) }, "Back"),
+  );
+  leave = () => { closed = true; running = false; cancelAnimationFrame(frame); guide.close(); camera.close(); cue.close(); keepAwake(false); };
+  refresh();
+  loop();
+  Promise.all([camera.open(video, true), tracker.open().then((x) => { landmarker = x; }).catch(() => { toast("Face tracking doesn't work in this browser, so photos use a countdown."); })]).then(() => {
+    if (closed) return camera.close();
+    main.disabled = false;
+    if (current()) say.textContent = "Fit your face in the oval, then tap Start";
+    else finish();
+  }).catch((e) => { say.textContent = e.name === "NotAllowedError" ? "Camera access was refused. Reload the page and tap Allow." : e.message; });
+}
+
+function drawRing(canvas, part, green, placed) {
+  const g = canvas.getContext("2d"), count = 72;
+  g.clearRect(0, 0, 520, 520);
+  // How big the face should be. Gone while turning, when it no longer applies.
+  if (placed !== null) {
+    g.lineWidth = 5;
+    g.setLineDash([16, 12]);
+    g.strokeStyle = placed ? "#3df0a0" : "#ffb52e";
+    g.beginPath();
+    g.ellipse(260, 260, 118, 164, 0, 0, 2 * Math.PI);
+    g.stroke();
+    g.setLineDash([]);
+  }
+  g.lineWidth = 6;
+  g.lineCap = "round";
+  for (let i = 0; i < count; i += 1) {
+    const a = i / count * 2 * Math.PI - Math.PI / 2, on = i < part * count;
+    g.strokeStyle = green || on ? "#3df0a0" : "#4a6ba088";
+    g.beginPath();
+    g.moveTo(260 + Math.cos(a) * 236, 260 + Math.sin(a) * 236);
+    g.lineTo(260 + Math.cos(a) * (on ? 254 : 248), 260 + Math.sin(a) * (on ? 254 : 248));
+    g.stroke();
+  }
+}
+
+const lightCheck = document.createElement("canvas");
+function tooDark(video) {
+  lightCheck.width = lightCheck.height = 24;
+  const g = lightCheck.getContext("2d", { willReadFrequently: true });
+  g.drawImage(video, 0, 0, 24, 24);
+  const d = g.getImageData(4, 4, 16, 16).data;
+  let sum = 0;
+  for (let i = 0; i < d.length; i += 4) sum += d[i] * 0.3 + d[i + 1] * 0.59 + d[i + 2] * 0.11;
+  return sum / 256 < 38;
 }
 
 // ---------- voice ----------

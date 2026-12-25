@@ -15,12 +15,6 @@ export function cameraDirection(alpha, beta, gamma) {
   };
 }
 
-/** The same for the front camera, which faces the other way. */
-export function frontCameraDirection(alpha, beta, gamma) {
-  const { heading, elevation } = cameraDirection(alpha, beta, gamma);
-  return { heading: (heading + 180) % 360, elevation: -elevation };
-}
-
 /** Reads "178", "178 cm", "1.78 m", 5'10" or "5 ft 10". Returns meters, or null if it makes no sense. */
 export function parseHeight(text) {
   const t = text.trim().toLowerCase().replace(",", ".");
@@ -34,9 +28,8 @@ export function parseHeight(text) {
 
 /** Which directions have been photographed. Walking around someone while facing them turns the phone once around. */
 export class Coverage {
-  constructor(rings, bins, arc = 360) {
+  constructor(rings, bins) {
     this.rings = rings;
-    this.arc = arc; // Less than 360: only that much, centered on the starting direction.
     this.bins = bins;
     this.filled = new Set();
     this.start = null;
@@ -50,20 +43,10 @@ export class Coverage {
     return new Coverage([{ name: "below", min: -60, max: -12 }, { name: "level", min: -12, max: 15 }, { name: "above", min: 15, max: 75 }], 15);
   }
 
-  /** An arm's length sweep around your own face. */
-  static selfie() {
-    return new Coverage([{ name: "below", min: -60, max: -12 }, { name: "level", min: -12, max: 15 }, { name: "above", min: 15, max: 75 }], 11, 150);
-  }
-
   cell(heading, elevation) {
     const ring = this.rings.findIndex((r) => elevation >= r.min && elevation < r.max);
     if (ring < 0) return null;
     const turn = (heading - (this.start ?? heading) + 360) % 360;
-    if (this.arc < 360) {
-      const width = this.arc / (this.bins - 1), side = turn > 180 ? turn - 360 : turn;
-      const bin = Math.round(side / width) + (this.bins - 1) / 2;
-      return bin >= 0 && bin < this.bins ? { ring, bin } : null;
-    }
     const width = 360 / this.bins;
     return { ring, bin: Math.round(turn / width) % this.bins };
   }
@@ -125,4 +108,61 @@ export function takeProblem(take, noiseFloor) {
   if (take.peak_dbfs < -30) return "Too quiet. Move closer and record it again.";
   if (noiseFloor != null && take.rms_dbfs - noiseFloor < 20) return "The room is too noisy for this level.";
   return null;
+}
+
+/** Head angles from the tracker's 4x4 matrix (column by column), in degrees. Yaw is toward the person's own left, pitch is chin up. */
+export function headAngles(m) {
+  const size = Math.hypot(m[8], m[9], m[10]) || 1;
+  return {
+    yaw: Math.atan2(m[8], m[10]) / RAD, pitch: Math.asin(Math.max(-1, Math.min(1, m[9] / size))) / RAD, roll: Math.atan2(m[1], m[0]) / RAD,
+    distance: -m[14],
+  };
+}
+
+const turns = (pitch, yaws, say) => yaws.map((yaw) => ({ id: `${pitch > 0 ? "up" : pitch < 0 ? "down" : "level"}_${yaw}`, yaw, pitch, say }));
+
+/** The face scan: 21 head positions, in an order that never jumps far. */
+export const FACE_STEPS = [
+  { id: "front", yaw: 0, pitch: 0, say: "Look straight at the phone" },
+  ...turns(0, [15, 30, 45, 60, 85], "Slowly turn your head to your left"),
+  ...turns(0, [-15, -30, -45, -60, -85], "Now slowly turn your head to your right"),
+  ...turns(20, [0, 25, 45, -25, -45], "Back to the middle, and lift your chin"),
+  ...turns(-20, [0, 25, 45, -25, -45], "Back to the middle, and lower your chin"),
+].map((s) => ({ ...s, profile: Math.abs(s.yaw) === 85 }));
+
+export const inPosition = (step, a) => Math.abs(a.yaw - step.yaw) <= 7 && Math.abs(a.pitch - step.pitch) <= 9;
+
+/** What to tell someone whose head is at these angles. The side is always their own. */
+export function headHint(step, a) {
+  const side = step.yaw - a.yaw, up = step.pitch - a.pitch;
+  if (step.profile) return { text: `Keep turning ${step.yaw > 0 ? "LEFT" : "RIGHT"} until you see your shoulder. It beeps when it has it`, arrow: step.yaw > 0 ? "left" : "right" };
+  if (Math.abs(side) > 7) {
+    const where = side > 0 ? "left" : "right";
+    return { text: `Turn your head ${Math.abs(side) < 16 ? "a little " : ""}to your ${where.toUpperCase()}`, arrow: where };
+  }
+  if (Math.abs(up) > 9) return up > 0 ? { text: "Lift your chin", arrow: "up" } : { text: "Lower your chin", arrow: "down" };
+  return { text: "Hold still", arrow: null };
+}
+
+/** Whether the face is a good size and place in the picture. Distances are the tracker's own scale, so they measure size on screen. */
+export function framing(face, distance) {
+  if (distance > 58) return "Move closer to the phone";
+  if (distance < 33) return "Move back a little";
+  if (face.x < 0.3 || face.x > 0.7 || face.y < 0.28 || face.y > 0.72) return "Put your face in the oval";
+  return null;
+}
+
+/** Whether an expression is being made, compared with that person's relaxed face. Null: the tracker can't tell this one. */
+export function makesFace(id, now, rest) {
+  const more = (...names) => names.reduce((n, k) => n + (now[k] ?? 0) - (rest?.[k] ?? 0), 0) / names.length;
+  const tests = {
+    neutral: () => (now.jawOpen ?? 0) < 0.15 && (now.mouthSmileLeft ?? 0) < 0.35 && (now.eyeBlinkLeft ?? 0) < 0.5,
+    smile: () => more("mouthSmileLeft", "mouthSmileRight") > 0.4,
+    jaw_open: () => more("jawOpen") > 0.45,
+    brows_up: () => more("browInnerUp", "browOuterUpLeft", "browOuterUpRight") > 0.35,
+    brows_down: () => more("browDownLeft", "browDownRight") > 0.3,
+    eyes_closed: () => more("eyeBlinkLeft", "eyeBlinkRight") > 0.4,
+    pucker: () => more("mouthPucker") > 0.4,
+  };
+  return tests[id] ? tests[id]() : null;
 }

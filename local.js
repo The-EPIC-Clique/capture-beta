@@ -4,7 +4,7 @@
 import { Zip, cleanJpeg, measureWav, sha256, sharpnessOf } from "./files.js";
 import script from "./script.js";
 
-const VERSION = "0.4.0";
+const VERSION = "0.5.0";
 const SCOPES = ["body_likeness", "face_likeness", "voice_recording", "voice_synthesis"];
 const NEEDS = { body: "body_likeness", head: "face_likeness", expressions: "face_likeness" };
 
@@ -155,7 +155,7 @@ const routes = {
         index.frames.push({
           id: name, pass: info.pass, timestamp_s: number(info.timestamp_s) ?? 0, image: `${section}/images/${name}.jpg`, image_size: size, intrinsics, intrinsics_source,
           camera_to_pose_space: null, upright_rotation_cw_deg: lens.upright, exposure_ms: lens.exposure ? lens.exposure * 1000 : null, iso: lens.iso, tracking: "none",
-          sharpness, heading_deg: number(info.heading_deg), elevation_deg: number(info.elevation_deg), bin: info.bin ?? null, depth: null, face: null,
+          sharpness, heading_deg: number(info.heading_deg), elevation_deg: number(info.elevation_deg), bin: info.bin ?? null, head_pose: info.head_pose ?? null, depth: null, face: null,
         });
         p.manifest.sections[section] = { index: `${section}/frames.json`, count: index.frames.length };
       }
