@@ -146,6 +146,26 @@ async function keepAwake(on) {
 
 // ---------- first screen ----------
 
+let logoShown = false;
+
+/** The logo. When the app opens, one white logo appears and its trail springs out behind it. Tap it to see that again. */
+function logo() {
+  const still = h("img", { src: "./logo.webp", alt: "Epic Clique", width: 999, height: 1000 });
+  const mark = h("div", { class: "mark" }, Array.from({ length: 7 }, () => h("i")), still);
+  const play = async () => {
+    const layers = new Image();
+    layers.src = "./logo-layers.webp";
+    try { await Promise.all([layers.decode(), still.decode()]); } catch { /* Then the finished logo just shows. */ }
+    mark.classList.remove("wait", "play");
+    void mark.offsetWidth; // Restarts the animation.
+    if (layers.naturalWidth) mark.classList.add("play");
+  };
+  mark.addEventListener("click", play);
+  if (!logoShown) { mark.classList.add("wait"); play(); }
+  logoShown = true;
+  return mark;
+}
+
 let script;
 
 const home = attempt(async () => {
@@ -153,7 +173,7 @@ const home = attempt(async () => {
   script = start.script;
   const label = () => `Music ${music.on ? "on" : "off"}`;
   menu(
-    h("header", { class: "brand" }, h("img", { src: "./logo.webp", alt: "Epic Clique", width: 999, height: 1000 }),
+    h("header", { class: "brand" }, logo(),
       h("h1", {}, "3D Capture Studio"), h("p", {}, "Body / Face / Voice")),
     PHONE ? h("p", { class: "dim" }, "Scans, recordings and signatures stay on this phone. This page has no upload. They only leave when you save a file.")
       : h("p", { class: "dim" }, "Everything goes straight to your PC. Nothing is kept on this phone or sent anywhere else."),
@@ -750,7 +770,7 @@ function lockScreen(lock) {
     localStorage.setItem("epic-lock", lock);
     await home();
   });
-  menu(h("header", { class: "brand" }, h("img", { src: "./logo.webp", alt: "Epic Clique", width: 999, height: 1000 }),
+  menu(h("header", { class: "brand" }, logo(),
     h("h1", {}, "3D Capture Studio"), h("p", {}, "Private beta")),
   h("form", { onsubmit: (e) => { e.preventDefault(); open(); } }, box, h("button", { class: "go wide" }, "Open")));
 }
