@@ -357,6 +357,10 @@ const person = attempt(async (id) => {
         } finally { e.target.disabled = false; }
       }),
     }, s.self ? `Send to ${s.creator}` : PHONE ? "Save to a file" : "Finish and save"),
+    PHONE ? h("button", { class: "wide", onclick: attempt(async (e) => {
+      e.target.disabled = true;
+      try { await outbox.empty(); await saveScreen(s, true); } finally { e.target.disabled = false; }
+    }) }, "Save for Claude (files under 25 MB)") : null,
     h("button", { class: "wide", onclick: home }, "Back"),
     h("button", {
       class: "wide", onclick: attempt(async () => {
@@ -370,8 +374,11 @@ const person = attempt(async (id) => {
 });
 
 /** Turns a scan into one or more zip files for the Files app. */
-async function saveScreen(s) {
-  const plan = await store.planExport(s.id, s.self ? 90e6 : 150e6); // Smaller parts are easier to send in a message.
+async function saveScreen(s, claude = false) {
+  // Smaller parts are easier to send in a message. A chat with Claude takes files up to 30 MB.
+  const plan = claude ? await store.planExport(s.id, 25e6, true) : await store.planExport(s.id, s.self ? 90e6 : 150e6);
+  const sends = s.self && !claude;
+  let made = 0;
   const status = h("p", { role: "status" }), bar = h("progress", { max: 1 }), actions = h("div", {});
   let url;
   const free = () => { if (url) URL.revokeObjectURL(url); url = null; };
@@ -380,25 +387,28 @@ async function saveScreen(s) {
     actions.replaceChildren();
     bar.hidden = false;
     status.textContent = "Packing. Keep this page open.";
-    const { name, blob } = await plan.build((f) => { bar.value = f; });
+    const { name, blob, holds } = await plan.build((f) => { bar.value = f; });
     bar.hidden = true;
     url = URL.createObjectURL(blob);
-    status.textContent = `${name} is ready (${Math.max(1, Math.round(blob.size / 1e6))} MB).`;
+    made += 1;
+    const size = `${Math.max(1, Math.round(blob.size / 1e6))} MB`;
+    status.textContent = claude ? `File ${made} is ready: ${holds === "voice" ? "voice" : "photos"}, ${size}.${plan.done ? " This is the last one." : " More follow."}` : `${name} is ready (${size}).`;
     const after = h("button", {
-      class: "wide", hidden: true, onclick: plan.done ? attempt(async () => { await store.markSaved(s.id); await home(); }) : next,
-    }, s.self ? (plan.done ? "I sent it, done" : "I sent it, make the next part") : plan.done ? "It's in Files, I'm done" : "It's in Files, make the next part");
+      class: "wide", hidden: true, onclick: plan.done ? attempt(async () => { await store.markSaved(s.id); await (claude ? person(s.id) : home()); }) : next,
+    }, sends ? (plan.done ? "I sent it, done" : "I sent it, make the next part") : plan.done ? "It's in Files, I'm done" : claude ? "It's in Files, make the next file" : "It's in Files, make the next part");
     // The share sheet lets the person pick the folder. Not every browser has it, so a plain download stays available.
     const file = new File([blob], name, { type: "application/zip" }), sharing = navigator.canShare?.({ files: [file] });
     actions.replaceChildren(...[
       sharing ? h("button", { class: "go wide", onclick: attempt(async () => {
         try { await navigator.share({ files: [file] }); after.hidden = false; } catch (e) { if (e.name !== "AbortError") throw e; }
-      }) }, s.self ? "Send this file" : "Save this file") : null,
+      }) }, sends ? "Send this file" : "Save this file") : null,
       h("a", { class: sharing ? "button wide" : "button go wide", href: url, download: name, onclick: () => { after.hidden = false; } }, sharing ? "Download instead" : "Save this file"),
       after,
     ].filter(Boolean));
   });
-  menu(h("h1", {}, s.self ? `Send to ${s.creator}` : "Save to a file"),
-    s.self ? h("div", { class: "statement" }, h("b", {}, "How to send it: "), `use AirDrop if you're together, or Messages if not. If the file is too big, save it to Files and share it from there with ${s.creator} only. This file has your face and voice in it, so never post it publicly.`)
+  menu(h("h1", {}, claude ? "Save for Claude" : s.self ? `Send to ${s.creator}` : "Save to a file"),
+    claude ? h("div", { class: "statement" }, h("b", {}, "For each file: "), "tap Save this file, choose Save to Files, then On My iPhone. When you have them all, attach them in the chat with Claude. Every photo keeps its full quality.")
+      : s.self ? h("div", { class: "statement" }, h("b", {}, "How to send it: "), `use AirDrop if you're together, or Messages if not. If the file is too big, save it to Files and share it from there with ${s.creator} only. This file has your face and voice in it, so never post it publicly.`)
       : h("div", { class: "statement" }, h("b", {}, "Keep it private: "), "choose Save to Files, then On My iPhone. A folder under iCloud Drive gets uploaded to your own Apple account."),
     status, bar, actions,
     h("p", { class: "dim" }, "The scan also stays here until you delete it. The file isn't locked with a password, so only share it with people who should have it."),

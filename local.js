@@ -229,8 +229,11 @@ export async function local(method, path, body, info = {}) {
 
 export const markSaved = (id) => change(async ({ get, people }) => { const p = await person(get, id); p.saved_at = now(); people.put(p); });
 
-/** Plans the zip files for a person. Big scans are split so the phone never has to hold them whole. */
-export async function planExport(id, partSize) {
+/**
+ * Plans the zip files for a person. Big scans are split so the phone never has to hold them whole.
+ * With `small`, no file is ever bigger than partSize, and recordings don't share a file with photos.
+ */
+export async function planExport(id, partSize, capped = false) {
   const { manifest, indexes } = await change(({ get }) => person(get, id), "readonly");
   if (!Object.keys(manifest.sections).length) throw new Error("There is nothing to save yet.");
   const json = (x) => new TextEncoder().encode(JSON.stringify(x)).buffer;
@@ -245,19 +248,27 @@ export async function planExport(id, partSize) {
     ...["body", "head", "expressions"].flatMap((s) => (indexes[s]?.frames ?? []).map((f) => f.image)),
   ].filter(Boolean);
   const paths = manifest.sections.voice ? listed : listed.filter((f) => !f.startsWith("voice/"));
+  if (capped) paths.sort((a, b) => a.startsWith("voice/") - b.startsWith("voice/"));
   const sums = [];
-  let next = 0, part = 0, finished = false;
+  const spare = 300 * (paths.length + 10); // The checksums and the zip's own lists.
+  let next = 0, part = 0, finished = false, waiting = null;
   return {
     get done() { return finished; },
     /** Builds the next zip. */
     async build(progress) {
       const zip = new Zip();
+      let holds = null;
       part += 1;
       const put = async (path, buffer) => { sums.push([path, await sha256(buffer)]); zip.add(`${id}/${path}`, buffer); };
       if (part === 1) for (const [path, buffer] of small) await put(path, buffer);
       while (next < paths.length && zip.size < partSize) {
-        const buffer = await read("files", key(id, paths[next]));
+        const voice = paths[next].startsWith("voice/");
+        if (capped && voice && holds === "photos") break;
+        const buffer = waiting ?? await read("files", key(id, paths[next]));
         if (!buffer) throw new Error(`${paths[next]} is missing on this phone, so the scan can't be saved whole.`);
+        waiting = null;
+        if (capped && holds && zip.size + buffer.byteLength + spare > partSize) { waiting = buffer; break; }
+        holds = voice ? "voice" : "photos";
         await put(paths[next], buffer);
         next += 1;
         progress(next / paths.length);
@@ -267,6 +278,7 @@ export async function planExport(id, partSize) {
         zip.add(`${id}/files.sha256`, new TextEncoder().encode(sums.map(([p, s]) => `${s}  ${p}\n`).join("")).buffer);
         finished = true;
       }
+      if (capped) return { name: `${id}_small_part${part}.zip`, blob: zip.blob(), holds };
       const only = finished && part === 1;
       return { name: only ? `${id}.zip` : `${id}_part${part}.zip`, blob: zip.blob() };
     },
