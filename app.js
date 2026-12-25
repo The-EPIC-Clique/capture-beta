@@ -855,10 +855,11 @@ function guided(s, section, carryOn = false) {
         test = await store.readPhoto(await camera.shoot());
       }
       if (closed) return;
-      const problem = lightProblem(test);
+      // Every iPhone this runs on has a front camera of 7 megapixels or more.
+      const soft = area(test.size) < 6e6 && /iPhone/.test(navigator.userAgent), problem = soft ? "The camera only gives small photos" : lightProblem(test);
       if (!problem) { lit = true; return begin(); }
       say.textContent = problem;
-      warn.textContent = `Face a window in daylight, or turn on every lamp in front of you. In dim light the phone smears the skin away. Light reading: ISO ${Math.round(test.iso)}, it should be ${GOOD_ISO} or less.`;
+      warn.textContent = soft ? `${megapixels(test.size)} megapixels instead of about 12. Close every other app that uses the camera, turn off Low Power Mode, swipe this app away and open it again.` : `Face a window in daylight, or turn on every lamp in front of you. In dim light the phone smears the skin away. Light reading: ISO ${Math.round(test.iso)}, it should be ${GOOD_ISO} or less.`;
       main.textContent = "Check again";
       anyway.hidden = false;
       cue.say(problem);

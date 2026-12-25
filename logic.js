@@ -1,7 +1,7 @@
 // Pure functions, tested with node. Nothing here touches the page.
 
 /** The phone version's number. web/server.py has the same one. */
-export const VERSION = "0.6.0";
+export const VERSION = "0.6.1";
 
 const RAD = Math.PI / 180;
 
