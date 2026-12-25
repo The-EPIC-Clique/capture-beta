@@ -1,4 +1,4 @@
-import { Coverage, FACE_STEPS, Steady, cameraDirection, encodeWav, framing, headAngles, headHint, inPosition, isBlurred, makesFace, parseHeight, takeProblem } from "./logic.js";
+import { Coverage, FACE_STEPS, Steady, VERSION, cameraDirection, encodeWav, framing, headAngles, headHint, inPosition, isBlurred, makesFace, parseHeight, takeProblem } from "./logic.js";
 import { guideHead } from "./guide.js";
 import { music } from "./music.js";
 import { tracker } from "./tracker.js";
@@ -745,9 +745,11 @@ function guided(s, section) {
   const faces = section === "expressions";
   const steps = faces ? EXPRESSIONS.map(([id, say]) => ({ id, say, yaw: 0, pitch: 0 })) : FACE_STEPS;
   const got = new Set(faces ? s.done.expressions.map((f) => f.pass) : s.done.head.filter((f) => f.pass === "turn").map((f) => steps[f.bin]?.id));
+  const retaken = new Set();
   const sharp = s.done[section].map((f) => f.sharpness);
   let landmarker = null, running = false, closed = false, shooting = false, spoken = "", frame = 0;
   let live = null, last = null, lostAt = 0, base = null, rest = null, stillSince = 0, stepSince = 0, shown = { yaw: 0, pitch: 0 }, tookAt = -1e9, dark = false, checkedLight = 0, placed = false;
+  let turnedAt = -1e9, seenAt = 0, timed = false, renewing = false, renewedAt = 0, renewals = 0, straight = true, wrote = 0, restarts = 0, lastPrint = "", changedAt = 0;
 
   const video = h("video", { muted: true, playsInline: true, autoplay: true });
   const model = h("canvas", { class: "guide", "aria-hidden": "true" }), ring = h("canvas", { class: "ring", width: 520, height: 520, "aria-hidden": "true" });
@@ -756,6 +758,8 @@ function guided(s, section) {
   const info = h("p", { class: "dim" }), warn = h("p", { class: "bad" });
   const main = h("button", { class: "go wide", disabled: true, onclick: attempt(async () => (running ? stop() : begin())) }, "Start");
   const skip = h("button", { class: "wide", hidden: true, onclick: () => { const c = current(); if (c) { steps.push(...steps.splice(steps.indexOf(c), 1)); next(); } } }, "Skip this one for now");
+  const timer = h("button", { class: "wide", hidden: true, onclick: () => { timed = true; stepSince = performance.now(); } }, "Take this one on a timer");
+  const status = h("p", { class: "dim status" });
   const guide = guideHead(model);
   // The order can change with Skip, but a photo's number always means the same position.
   const numbers = new Map(steps.map((x, i) => [x.id, i]));
@@ -768,6 +772,7 @@ function guided(s, section) {
     keepAwake(true);
     running = true;
     skip.hidden = false;
+    seenAt = performance.now();
     main.textContent = "Pause";
     spoken = "";
     next();
@@ -776,7 +781,7 @@ function guided(s, section) {
   function stop() {
     running = false;
     keepAwake(false);
-    skip.hidden = true;
+    skip.hidden = timer.hidden = true;
     main.textContent = got.size ? "Continue" : "Start";
     say.textContent = "Paused";
   }
@@ -785,6 +790,7 @@ function guided(s, section) {
     const step = current();
     stepSince = performance.now();
     stillSince = 0;
+    renewals = 0;
     refresh();
     if (!step) return finish();
     if (step.say !== spoken) { spoken = step.say; cue.say(step.say); }
@@ -816,7 +822,10 @@ function guided(s, section) {
         },
         async done(r) {
           warn.textContent = r.size[0] * r.size[1] < 6e6 ? `This browser only gives ${megapixels(r.size)} megapixel photos, so fine skin detail will be limited. Keep going.` : "";
-          if (!faces && isBlurred(r.sharpness, sharp)) {
+          // One retake at most. A side view or dim light can look blurred every time, and must not hold up the scan.
+          if (!faces && !retaken.has(step.id) && isBlurred(r.sharpness, sharp)) {
+            retaken.add(step.id);
+            toast("That one was blurry, so it takes it once more.");
             await api("DELETE", `people/${s.id}/photo/${section}/${r.id}`);
             got.delete(step.id);
             refresh();
@@ -832,26 +841,27 @@ function guided(s, section) {
   function judge(now, face) {
     const step = current(), waited = now - stepSince;
     if (!step) return null;
-    if (!landmarker) { // No tracker on this device: a slow, spoken countdown instead.
+    if (!landmarker || timed) { // No tracker, or it can't see this person: a slow countdown instead.
       const left = Math.ceil((4500 - waited) / 1000);
       if (left <= 0) shoot(step);
       return { text: `${step.say}${step.profile ? ", all the way to the side" : ""}. Photo in ${Math.max(1, left)}`, arrow: null };
     }
-    if (dark) return { text: "Too dark. Face a window or a lamp", arrow: null };
+    if (dark) return { text: "Too dark. Face a window or a lamp", arrow: null, straight: true };
     if (!live) {
       // Sideways, the tracker loses the face. That is the signal that the turn is complete.
-      if (step.profile && last && last.yaw * Math.sign(step.yaw) > 38 && now - lostAt < 6000) {
+      if (step.profile && now - turnedAt < 6000) {
         if (now - lostAt > 900) shoot(step);
         return { text: "Hold still", arrow: null };
       }
-      return { text: last && Math.abs(last.yaw) > 38 ? "Turn back toward the phone" : "Put your face in the oval", arrow: null };
+      if (last && Math.abs(last.yaw) > 38 && now - lostAt < 5000) return { text: "Turn back toward the phone", arrow: null, straight: true };
+      return { text: "I can't see your face. Look straight at the phone", arrow: null, straight: true };
     }
     const problem = Math.abs(live.yaw) < 35 ? framing(face, live.distance) : null;
     placed = !problem;
-    if (problem) { stillSince = 0; return { text: problem, arrow: null }; }
+    if (problem) { stillSince = 0; return { text: problem, arrow: null, straight: true }; }
     const still = now - stillSince;
     if (faces) {
-      if (!inPosition({ yaw: 0, pitch: 0 }, live)) return { text: "Look straight at the phone", arrow: null };
+      if (!inPosition({ yaw: 0, pitch: 0 }, live)) return { text: "Look straight at the phone", arrow: null, straight: true };
       const made = makesFace(step.id, face.shapes, rest);
       if (step.id === "neutral" && made) rest = face.shapes;
       const left = Math.ceil(((made === null ? 4500 : 9000) - waited) / 1000);
@@ -868,16 +878,34 @@ function guided(s, section) {
     return headHint(step, live);
   }
 
+  /** On a phone the tracker can stop seeing anything without an error. A new one gets it going again. */
+  function renew(now) {
+    if (!landmarker || renewing) return;
+    // Broken, nobody seen for a while, or no photo for a long while.
+    const due = landmarker.broken() || now - seenAt > 3000 || now - stepSince > 12000;
+    if (!due || (renewals && now - renewedAt < 3000 * Math.min(8, 2 ** renewals))) return;
+    renewing = true;
+    renewals += 1;
+    restarts += 1;
+    tracker.again(landmarker).then((x) => { landmarker = x; }).catch(() => { landmarker = null; stepSince = performance.now(); })
+      .finally(() => { renewing = false; renewedAt = performance.now(); });
+  }
+
   function loop() {
     if (closed) return;
     frame = requestAnimationFrame(loop);
     const now = performance.now(), step = current();
     let order = null;
+    if (running && video.paused) video.play().catch(() => {});
     if (running && !shooting && video.readyState >= 2) {
       let face = null;
-      if (landmarker) {
+      if (landmarker && !renewing) {
         try { face = tracker.look(landmarker, video, now); } catch { landmarker = null; stepSince = now; }
         if (now - checkedLight > 1000) { checkedLight = now; dark = tooDark(video); }
+        // A broken tracker can also repeat its last answer forever. Real looks are never exactly the same.
+        const print = face?.matrix.join();
+        if (print !== lastPrint) { lastPrint = print; changedAt = now; }
+        if (face && now - changedAt > 1500) face = null;
         if (face) {
           const raw = headAngles(face.matrix);
           // Phones are held a bit low or tilted. The first look straight ahead becomes the middle.
@@ -887,13 +915,24 @@ function guided(s, section) {
           if (speed > 30) stillSince = 0;
           else stillSince ||= now;
           live = last = a;
+          if (step?.profile && a.yaw * Math.sign(step.yaw) > 38) turnedAt = now;
+          seenAt = now;
+          timed = false;
         } else {
           if (live) lostAt = now;
           live = null;
           stillSince = 0;
         }
+        renew(now);
       }
       order = judge(now, face);
+      straight = !!order?.straight;
+      // Nobody should be stuck: after a while without a photo there is always another way.
+      timer.hidden = timed || !landmarker || now - stepSince < 8000;
+    }
+    if (now - wrote > 500) {
+      wrote = now;
+      status.textContent = [`Version ${VERSION}`, `picture ${video.videoWidth}x${video.videoHeight}`, !landmarker ? "no tracking" : live ? `turn ${Math.round(live.yaw)}, tilt ${Math.round(live.pitch)}, distance ${Math.round(live.distance)}` : "no face", `position ${step?.id ?? "none"}`, `restarts ${restarts}`].join(" · ");
     }
     if (order) {
       say.textContent = order.text;
@@ -901,7 +940,10 @@ function guided(s, section) {
     } else if (!running) arrow.className = "arrow";
     // The guide head repeats the move from where the person is now to where they should be.
     const green = now - tookAt < 450;
-    if (step) {
+    if (step && running && straight) {
+      for (const k of ["yaw", "pitch"]) shown[k] *= 0.8;
+      guide.draw({ ...shown, expression: null, amount: 0, done: green });
+    } else if (step) {
       const from = running && live && !step.profile ? live : step.profile ? { yaw: step.yaw * 0.6, pitch: 0 } : { yaw: 0, pitch: 0 };
       const t = Math.min(1, ((now - stepSince) % 2400) / 1100), ease = t * t * (3 - 2 * t);
       const goal = { yaw: from.yaw + (step.yaw - from.yaw) * ease, pitch: from.pitch + (step.pitch - from.pitch) * ease };
@@ -909,12 +951,12 @@ function guided(s, section) {
       guide.draw({ ...shown, expression: faces ? step.id : null, amount: faces ? ease : 0, done: green });
     } else guide.draw({ done: true });
     stage.classList.toggle("took", green);
-    drawRing(ring, got.size / steps.length, green, live && Math.abs(live.yaw) < 35 ? placed : null);
+    drawRing(ring, got.size / steps.length, green, !running ? (step ? false : null) : live ? (Math.abs(live.yaw) < 35 ? placed : null) : straight ? false : null);
   }
 
   show(
     h("h1", {}, faces ? "Expressions" : "Face scan"),
-    stage, info, warn, main, skip,
+    stage, info, warn, main, timer, skip,
     h("p", { class: "dim" }, faces
       ? "Copy the 3D head and hold it. The photo takes itself and you hear a chime."
       : "Stand the phone up at eye level, or hold it still, a bit more than a foot (35 cm) away. Move only your head and copy the 3D head. Each photo takes itself: you hear a chime and the circle flashes green. No glasses or hats, hair off your face, mouth closed."),
@@ -927,6 +969,7 @@ function guided(s, section) {
       }),
     }, "Delete these photos and start over") : null,
     h("button", { class: "wide", onclick: attempt(async () => { await outbox.empty(); await person(s.id); }) }, "Back"),
+    status,
   );
   leave = () => { closed = true; running = false; cancelAnimationFrame(frame); guide.close(); camera.close(); cue.close(); keepAwake(false); };
   refresh();

@@ -1,5 +1,8 @@
 // Pure functions, tested with node. Nothing here touches the page.
 
+/** The phone version's number. web/server.py has the same one. */
+export const VERSION = "0.5.1";
+
 const RAD = Math.PI / 180;
 
 /** Where the rear camera points, from the phone's orientation sensor. Heading is relative, not true north. */
@@ -146,9 +149,13 @@ export function headHint(step, a) {
 
 /** Whether the face is a good size and place in the picture. Distances are the tracker's own scale, so they measure size on screen. */
 export function framing(face, distance) {
-  if (distance > 58) return "Move closer to the phone";
-  if (distance < 33) return "Move back a little";
-  if (face.x < 0.3 || face.x > 0.7 || face.y < 0.28 || face.y > 0.72) return "Put your face in the oval";
+  if (distance > 43) return "Too far. Move closer to the phone";
+  if (distance < 23) return "Too close. Move back a little";
+  // The picture is not mirrored here: its left side is the person's right.
+  if (face.x < 0.28) return "Move a little to your LEFT";
+  if (face.x > 0.72) return "Move a little to your RIGHT";
+  if (face.y > 0.78) return "Lower the phone a little";
+  if (face.y < 0.24) return "Raise the phone a little";
   return null;
 }
 

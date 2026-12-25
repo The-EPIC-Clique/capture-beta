@@ -2,9 +2,9 @@
 // There is no upload code here, and the page's own rules (see build_phone.py) stop it from contacting any address.
 
 import { Zip, cleanJpeg, measureWav, sha256, sharpnessOf } from "./files.js";
+import { VERSION } from "./logic.js";
 import script from "./script.js";
 
-const VERSION = "0.5.0";
 const SCOPES = ["body_likeness", "face_likeness", "voice_recording", "voice_synthesis"];
 const NEEDS = { body: "body_likeness", head: "face_likeness", expressions: "face_likeness" };
 
