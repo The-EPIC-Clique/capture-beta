@@ -71,7 +71,7 @@ body.menu { min-height: 100vh; min-height: 100dvh; background: repeating-linear-
   0% { transform: none; animation-timing-function: cubic-bezier(.2, .7, .3, 1); }
   38% { transform: translate(calc(var(--dx) * 1.75), calc(var(--dy) * 1.75)); animation-timing-function: ease-in-out; }
   62% { transform: translate(calc(var(--dx) * .92), calc(var(--dy) * .92)); animation-timing-function: ease-in-out; }
-  82% { transform: translate(calc(var(--dx) * 1.1), calc(var(--dy) * 1.04)); animation-timing-function: ease-in-out; }
+  82% { transform: translate(calc(var(--dx) * 1.04), calc(var(--dy) * 1.04)); animation-timing-function: ease-in-out; }
   100% { transform: translate(var(--dx), var(--dy)); }
 }
 @keyframes kick { 0%, 100% { transform: none; } 30% { transform: translate(1.6%, -1%); } 60% { transform: translate(-.4%, .25%); } }
