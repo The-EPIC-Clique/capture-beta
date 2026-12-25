@@ -185,6 +185,10 @@ if (PHONE) {
     if (atHome) location.reload(); // Otherwise at the next visit to the first screen, so nothing typed or scanned is lost.
   });
   navigator.serviceWorker?.startMessages();
+  // An app that was only in the background doesn't load the page again, so it would never look for an update.
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) navigator.serviceWorker?.getRegistration().then((r) => r?.update()).catch(() => {});
+  });
 }
 
 const home = attempt(async () => {
@@ -207,6 +211,7 @@ const home = attempt(async () => {
     start.people.map((p) => h("button", { class: "item", onclick: () => person(p.id) },
       h("span", {}, p.name, h("small", {}, PHONE ? (p.finished ? "Saved to a file" : "Only on this phone, not saved to a file yet") : p.finished ? "Finished" : "In progress")), "›")),
     h("button", { class: "wide quiet", onclick: (e) => { music.toggle(); e.target.textContent = label(); } }, label()),
+    PHONE ? h("p", { class: "dim status" }, `Version ${VERSION}`) : null,
   );
   atHome = true;
 });
@@ -345,26 +350,13 @@ const person = attempt(async (id) => {
     s.self ? null : row(3, "Portraits", `${count("portraits")} of ${portraits.length} photos`, portraits.length > 0, () => poses(s, "portraits", portraits)),
     row(4, "Expressions", `${new Set(s.done.expressions.map((f) => f.pass)).size} of ${EXPRESSIONS.length} faces`, yes.face_likeness, () => (s.self ? guided(s, "expressions") : poses(s, "expressions", EXPRESSIONS))),
     row(5, "Voice script", `${Object.keys(s.voice.takes).length} of ${script.lines.length} lines`, yes.voice_recording, () => voiceScreen(s)),
-    h("button", {
-      class: "go wide", onclick: attempt(async (e) => {
-        e.target.disabled = true;
-        try {
-          await outbox.empty();
-          if (PHONE) return await saveScreen(s);
-          const done = await api("POST", `people/${id}/finish`);
-          menu(h("h1", {}, "Saved on your PC"), h("p", {}, `${done.files} files, all checked, in:`), h("p", { class: "statement" }, done.folder),
-            h("button", { class: "go wide", onclick: home }, "Done"));
-        } finally { e.target.disabled = false; }
+    PHONE ? saveButtons(s) : h("button", {
+      class: "go wide", onclick: busy(async () => {
+        const done = await api("POST", `people/${id}/finish`);
+        menu(h("h1", {}, "Saved on your PC"), h("p", {}, `${done.files} files, all checked, in:`), h("p", { class: "statement" }, done.folder),
+          h("button", { class: "go wide", onclick: home }, "Done"));
       }),
-    }, s.self ? `Send to ${s.creator}` : PHONE ? "Save to a file" : "Finish and save"),
-    PHONE && yes.face_likeness ? h("button", { class: "wide", disabled: !s.done.head.length, onclick: attempt(async (e) => {
-      e.target.disabled = true;
-      try { await outbox.empty(); await faceScreen(s); } finally { e.target.disabled = false; }
-    }) }, "Face file for Claude (one small file)") : null,
-    PHONE ? h("button", { class: "wide", onclick: attempt(async (e) => {
-      e.target.disabled = true;
-      try { await outbox.empty(); await saveScreen(s, true); } finally { e.target.disabled = false; }
-    }) }, "Everything for Claude, in parts") : null,
+    }, "Finish and save"),
     h("button", { class: "wide", onclick: home }, "Back"),
     h("button", {
       class: "wide", onclick: attempt(async () => {
@@ -376,6 +368,26 @@ const person = attempt(async (id) => {
     }, s.self ? "Delete my scan" : "Delete this person"),
   );
 });
+
+/** Runs a button's job once at a time, after every photo is stored. */
+const busy = (job) => attempt(async (e) => {
+  const button = e.target;
+  button.disabled = true;
+  try { await outbox.empty(); await job(); } finally { button.disabled = false; }
+});
+
+/** One obvious way to save, the others behind a second button. */
+function saveButtons(s) {
+  const face = (main) => h("button", { class: main ? "go wide" : "wide", onclick: busy(() => faceScreen(s)) }, "Face file for Claude (one small file)");
+  const whole = (main) => h("button", { class: main ? "go wide" : "wide", onclick: busy(() => saveScreen(s)) }, s.self ? `Send everything to ${s.creator}` : "Save everything to a file");
+  const parts = () => h("button", { class: "wide", onclick: busy(() => saveScreen(s, true)) }, "Everything for Claude, in several files");
+  // Someone who was invited sends the scan to a person, not to Claude.
+  const claude = s.done.head.length > 0 && !invite;
+  const others = () => menu(h("h1", {}, "Other ways to save"),
+    h("p", {}, "These have everything: all photos, expressions and voice at full quality. A big scan comes out as several files."),
+    claude ? whole() : null, parts(), h("button", { class: "wide", onclick: () => person(s.id) }, "Back"));
+  return [claude ? face(true) : whole(true), !claude && s.done.head.length ? face() : null, h("button", { class: "wide", onclick: others }, "Other ways to save")];
+}
 
 /** One small file with only the face photos, to attach in a chat. */
 async function faceScreen(s) {
@@ -390,7 +402,7 @@ async function faceScreen(s) {
   if (!open) return;
   bar.hidden = true;
   url = URL.createObjectURL(made.blob);
-  status.textContent = `Ready: ${made.photos} photos in one file, ${Math.max(1, Math.round(made.blob.size / 1e6))} MB.`;
+  status.textContent = `Ready: this is the only file. ${made.photos} photos, ${Math.max(1, Math.round(made.blob.size / 1e6))} MB.`;
   const file = new File([made.blob], made.name, { type: "application/zip" }), sharing = navigator.canShare?.({ files: [file] });
   actions.replaceChildren(...[
     sharing ? h("button", { class: "go wide", onclick: attempt(async () => {
