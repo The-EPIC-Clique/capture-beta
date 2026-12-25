@@ -4,8 +4,7 @@
 import { Zip, cleanJpeg, measureWav, sha256, sharpnessOf } from "./files.js";
 import script from "./script.js";
 
-const VERSION = "0.3.0";
-const PART_SIZE = 150e6;
+const VERSION = "0.4.0";
 const SCOPES = ["body_likeness", "face_likeness", "voice_recording", "voice_synthesis"];
 const NEEDS = { body: "body_likeness", head: "face_likeness", expressions: "face_likeness" };
 
@@ -82,7 +81,7 @@ const routes = {
   async "GET start"() {
     const all = await change(({ people }) => new Promise((ok, no) => { const r = people.getAll(); r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); }), "readonly");
     all.sort((a, b) => b.manifest.created_at.localeCompare(a.manifest.created_at));
-    return { script, people: all.map((p) => ({ id: p.id, name: p.manifest.subject.display_name, finished: !!p.saved_at, scopes: p.manifest.consent.scopes })) };
+    return { script, people: all.map((p) => ({ id: p.id, name: p.manifest.subject.display_name, finished: !!p.saved_at, self: p.manifest.capture_mode === "self", scopes: p.manifest.consent.scopes })) };
   },
 
   async "POST people"(_, body) {
@@ -91,6 +90,9 @@ const routes = {
     scopes.voice_synthesis &&= scopes.voice_recording;
     if (!text("display_name") || !text("subject_name") || !text("use_note")) throw new Error("Fill in both names and what the scans are for.");
     if (!Object.values(scopes).some(Boolean)) throw new Error("Nothing was agreed to.");
+    const self = b.self === true;
+    if (self && !text("creator_name")) throw new Error("Fill in who this is for.");
+    if (self && b.is_adult !== true) throw new Error("Scanning yourself is for adults only. If you're under 18, do it in person, together with a parent and the person who asked you.");
     if (b.is_adult !== true && !text("guardian_name")) throw new Error("A parent or guardian must sign.");
     if (b.height_m != null && !(b.height_m >= 0.5 && b.height_m <= 2.6)) throw new Error("Height must be between 50 and 260 cm.");
     if (b.height_m == null && (scopes.body_likeness || scopes.face_likeness)) throw new Error("Height is needed. It is the only thing that gives the model its real size.");
@@ -99,10 +101,10 @@ const routes = {
     const manifest = {
       format: "epic-capture-bundle", format_version: "1.1", bundle_id: crypto.randomUUID(), created_at: created,
       app: { name: "EPIC Capture Web", version: VERSION, build: "phone" },
-      device: { model_id: b.device || "browser", os_version: b.os_version || "", has_lidar: false, has_truedepth: false }, units: "meters",
+      device: { model_id: b.device || "browser", os_version: b.os_version || "", has_lidar: false, has_truedepth: false }, units: "meters", capture_mode: self ? "self" : "assisted",
       subject: { slug: slug(text("display_name")), display_name: text("display_name"), height_m: b.height_m ?? null, clothing_note: text("clothing_note") },
       consent: {
-        statement_version: text("statement_version"), statement_text: b.statement_text, subject_name: text("subject_name"), is_adult: b.is_adult === true,
+        statement_version: text("statement_version"), statement_text: b.statement_text, subject_name: text("subject_name"), creator_name: text("creator_name") || null, is_adult: b.is_adult === true,
         guardian_name: text("guardian_name") || null, scopes, use_note: text("use_note"), signed_at: created, signature_file: "consent/signature.png", spoken_file: null,
       },
       sections: {},
@@ -116,7 +118,7 @@ const routes = {
     const { manifest, indexes } = await change(({ get }) => person(get, id), "readonly");
     const frames = (s) => (indexes[s]?.frames ?? []).map((f) => ({ id: f.id, pass: f.pass, bin: f.bin, sharpness: f.sharpness }));
     return {
-      id, name: manifest.subject.display_name, scopes: manifest.consent.scopes,
+      id, name: manifest.subject.display_name, self: manifest.capture_mode === "self", creator: manifest.consent.creator_name, scopes: manifest.consent.scopes,
       done: { body: frames("body"), head: frames("head"), expressions: frames("expressions"), portraits: (indexes.portraits?.shots ?? []).map((s) => s.id) },
       voice: {
         noise_floor_dbfs: indexes.voice?.noise_floor_dbfs ?? null,
@@ -147,7 +149,7 @@ const routes = {
         index.shots.push({ id: name, image: `portraits/images/${name}.jpg`, image_size: size, intrinsics, intrinsics_source, upright_rotation_cw_deg: lens.upright, distance_m: null, depth: null });
         p.manifest.sections.portraits = { index: "portraits/portraits.json", count: index.shots.length };
       } else {
-        const index = (p.indexes[section] ??= { section, camera: "rear_wide", pose_space: "none", exposure_locked: false, white_balance_locked: false, frames: [] });
+        const index = (p.indexes[section] ??= { section, camera: p.manifest.capture_mode === "self" ? "front_wide" : "rear_wide", pose_space: "none", exposure_locked: false, white_balance_locked: false, frames: [] });
         name = String(Math.max(-1, ...index.frames.map((x) => Number(x.id))) + 1).padStart(6, "0");
         index.white_balance_locked ||= info.white_balance_locked === true;
         index.frames.push({
@@ -228,7 +230,7 @@ export async function local(method, path, body, info = {}) {
 export const markSaved = (id) => change(async ({ get, people }) => { const p = await person(get, id); p.saved_at = now(); people.put(p); });
 
 /** Plans the zip files for a person. Big scans are split so the phone never has to hold them whole. */
-export async function planExport(id) {
+export async function planExport(id, partSize) {
   const { manifest, indexes } = await change(({ get }) => person(get, id), "readonly");
   if (!Object.keys(manifest.sections).length) throw new Error("There is nothing to save yet.");
   const json = (x) => new TextEncoder().encode(JSON.stringify(x)).buffer;
@@ -253,7 +255,7 @@ export async function planExport(id) {
       part += 1;
       const put = async (path, buffer) => { sums.push([path, await sha256(buffer)]); zip.add(`${id}/${path}`, buffer); };
       if (part === 1) for (const [path, buffer] of small) await put(path, buffer);
-      while (next < paths.length && zip.size < PART_SIZE) {
+      while (next < paths.length && zip.size < partSize) {
         const buffer = await read("files", key(id, paths[next]));
         if (!buffer) throw new Error(`${paths[next]} is missing on this phone, so the scan can't be saved whole.`);
         await put(paths[next], buffer);

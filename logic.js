@@ -15,10 +15,28 @@ export function cameraDirection(alpha, beta, gamma) {
   };
 }
 
+/** The same for the front camera, which faces the other way. */
+export function frontCameraDirection(alpha, beta, gamma) {
+  const { heading, elevation } = cameraDirection(alpha, beta, gamma);
+  return { heading: (heading + 180) % 360, elevation: -elevation };
+}
+
+/** Reads "178", "178 cm", "1.78 m", 5'10" or "5 ft 10". Returns meters, or null if it makes no sense. */
+export function parseHeight(text) {
+  const t = text.trim().toLowerCase().replace(",", ".");
+  const feet = t.match(/^(\d)\s*(?:'|’|′|ft\.?|feet|foot)\s*(?:(\d{1,2}(?:\.\d+)?)\s*(?:"|”|″|''|in\.?|inch|inches)?)?$/);
+  if (feet) return Number(feet[2] ?? 0) < 12 ? (Number(feet[1]) * 12 + Number(feet[2] ?? 0)) * 0.0254 : null;
+  const metric = t.match(/^(\d+(?:\.\d+)?)\s*(cm|m)?$/);
+  if (!metric) return null;
+  const n = Number(metric[1]), m = metric[2] === "m" || (!metric[2] && n < 3) ? n : n / 100;
+  return m >= 0.5 && m <= 2.6 ? m : null;
+}
+
 /** Which directions have been photographed. Walking around someone while facing them turns the phone once around. */
 export class Coverage {
-  constructor(rings, bins) {
+  constructor(rings, bins, arc = 360) {
     this.rings = rings;
+    this.arc = arc; // Less than 360: only that much, centered on the starting direction.
     this.bins = bins;
     this.filled = new Set();
     this.start = null;
@@ -32,10 +50,20 @@ export class Coverage {
     return new Coverage([{ name: "below", min: -60, max: -12 }, { name: "level", min: -12, max: 15 }, { name: "above", min: 15, max: 75 }], 15);
   }
 
+  /** An arm's length sweep around your own face. */
+  static selfie() {
+    return new Coverage([{ name: "below", min: -60, max: -12 }, { name: "level", min: -12, max: 15 }, { name: "above", min: 15, max: 75 }], 11, 150);
+  }
+
   cell(heading, elevation) {
     const ring = this.rings.findIndex((r) => elevation >= r.min && elevation < r.max);
     if (ring < 0) return null;
     const turn = (heading - (this.start ?? heading) + 360) % 360;
+    if (this.arc < 360) {
+      const width = this.arc / (this.bins - 1), side = turn > 180 ? turn - 360 : turn;
+      const bin = Math.round(side / width) + (this.bins - 1) / 2;
+      return bin >= 0 && bin < this.bins ? { ring, bin } : null;
+    }
     const width = 360 / this.bins;
     return { ring, bin: Math.round(turn / width) % this.bins };
   }

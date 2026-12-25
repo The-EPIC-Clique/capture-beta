@@ -1,8 +1,10 @@
-import { Coverage, Steady, cameraDirection, encodeWav, isBlurred, takeProblem } from "./logic.js";
+import { Coverage, Steady, cameraDirection, encodeWav, frontCameraDirection, isBlurred, parseHeight, takeProblem } from "./logic.js";
 import { music } from "./music.js";
 
 const CONSENT_VERSION = "1";
 const CONSENT_TEXT = "I agree to be scanned and recorded by the person named as creator, for characters in the games described below. I chose which parts I agree to: my body, my face, recordings of my voice, and an AI voice made from those recordings. Nothing I left off may be used. I can change my mind later by telling the creator, who will then delete my files and stop making anything new from them. My files must not be sold, posted publicly, or used to make me appear to say or do something outside those games without asking me again.";
+
+const SELF_CONSENT_TEXT = "I agree to scan and record myself and to send the files to the person or group named below, for characters in the games described below. I chose which parts I agree to: my face, recordings of my voice, and an AI voice made from those recordings. Nothing I left off may be used. I can change my mind later by telling them, and they will then delete my files and stop making anything new from them. My files must not be sold, posted publicly, or used to make me appear to say or do something outside those games without asking me again.";
 
 const EXPRESSIONS = [
   ["neutral", "Relaxed face, mouth closed"], ["smile", "Big smile with teeth"], ["jaw_open", "Mouth wide open"],
@@ -15,6 +17,11 @@ const PORTRAITS = [
   ["right", "Whole body, their right side toward you"], ["front_left", "Whole body, between front and their left"],
   ["front_right", "Whole body, between front and their right"], ["face_front", "Head and neck, facing you"],
   ["face_left", "Head and neck, their left profile"], ["face_right", "Head and neck, their right profile"],
+];
+
+const SELF_PORTRAITS = [
+  ["face_front", "Look straight at the phone"], ["face_left", "Turn your head to your right, so the phone sees your left side"],
+  ["face_right", "Turn your head to your left, so the phone sees your right side"],
 ];
 
 // ---------- small helpers ----------
@@ -168,9 +175,13 @@ function logo() {
 
 let script;
 
+/** Who invited this person to scan themselves, from the link they opened. See invite.js. */
+let invite = null;
+
 const home = attempt(async () => {
   const start = await api("GET", "start");
   script = start.script;
+  if (invite) return welcome(start.people);
   const label = () => `Music ${music.on ? "on" : "off"}`;
   menu(
     h("header", { class: "brand" }, logo(),
@@ -179,7 +190,9 @@ const home = attempt(async () => {
       : h("p", { class: "dim" }, "Everything goes straight to your PC. Nothing is kept on this phone or sent anywhere else."),
     PHONE && !(navigator.standalone || matchMedia("(display-mode: standalone)").matches) ? h("p", { class: "statement" }, h("b", {}, "Do this first: "),
       "tap Safari's Share button, choose Add to Home Screen, and open 3D Capture from there. Scans made in this tab don't move over. In a normal tab the iPhone can clear unsaved scans after about a week without opening this page, and a private tab loses them when it closes.") : null,
-    h("button", { class: "go wide", onclick: consentScreen }, "Add a person"),
+    PHONE ? h("button", { class: "go wide", onclick: selfConsentScreen }, "Scan yourself") : null,
+    h("button", { class: PHONE ? "wide" : "go wide", onclick: consentScreen }, PHONE ? "Scan someone who is with you" : "Add a person"),
+    PHONE ? h("button", { class: "wide", onclick: inviteScreen }, "Invite someone to scan themselves") : null,
     start.people.length ? h("h2", {}, "People") : null,
     start.people.map((p) => h("button", { class: "item", onclick: () => person(p.id) },
       h("span", {}, p.name, h("small", {}, PHONE ? (p.finished ? "Saved to a file" : "Only on this phone, not saved to a file yet") : p.finished ? "Finished" : "In progress")), "›")),
@@ -187,9 +200,51 @@ const home = attempt(async () => {
   );
 });
 
+/** What an invited person sees. */
+function welcome(people) {
+  const mine = people.filter((p) => p.self);
+  menu(
+    h("header", { class: "brand" }, logo(), h("h1", {}, "3D Capture Studio"), h("p", {}, "Body / Face / Voice")),
+    h("p", {}, h("b", {}, invite.by), " asked you to scan yourself for: ", h("b", {}, invite.use)),
+    h("p", {}, "You scan your face with the front camera and read some lines out loud. You choose which of those you do. Nothing is uploaded: at the end you send the file yourself."),
+    h("div", { class: "statement" }, h("b", {}, "Before you start: "), "use Safari, not a private tab or a page inside another app. Sit facing a window in a quiet room. Take off glasses and hats. Try to finish and send it today, because the phone can clear unsent scans after about a week."),
+    mine.map((p) => h("button", { class: "item", onclick: () => person(p.id) }, h("span", {}, p.name, h("small", {}, p.finished ? "Sent" : "Not sent yet, tap to continue")), "›")),
+    h("button", { class: "go wide", onclick: selfConsentScreen }, mine.length ? "Start another scan" : "Start"),
+    h("button", { class: "wide quiet", onclick: () => { invite = null; localStorage.removeItem("epic-invite"); home(); } }, "Not here for this invite? Open the full app"),
+  );
+}
+
+function inviteScreen() {
+  const input = (label, value) => { const i = h("input", { type: "text", autocomplete: "off", maxLength: 200, value }); return [i, h("label", { class: "field" }, h("span", {}, label), i)]; };
+  const [by, byF] = input("Your name or group, as they know it", localStorage.getItem("epic-by") ?? "");
+  const [use, useF] = input("What the scan is for (which games)", localStorage.getItem("epic-use") ?? "");
+  const share = attempt(async () => {
+    const who = by.value.trim(), what = use.value.trim();
+    if (!who || !what) throw new Error("Fill in both, so they know what they are agreeing to.");
+    localStorage.setItem("epic-by", who);
+    localStorage.setItem("epic-use", what);
+    const lock = document.querySelector('meta[name="epic-lock"]')?.content ?? "";
+    const url = `${new URL("./invite.html", location.href)}#${new URLSearchParams({ by: who, for: what, k: lock })}`;
+    if (navigator.share) {
+      try { await navigator.share({ title: "3D Capture Studio", text: `${who} invited you to scan yourself for ${what}. Open this in Safari:`, url }); } catch (e) { if (e.name !== "AbortError") throw e; }
+    } else {
+      await navigator.clipboard.writeText(url);
+      toast("Link copied.");
+    }
+  });
+  menu(h("h1", {}, "Invite someone"),
+    h("p", {}, "They open the link on their own phone, read and sign the consent themselves, scan their face, record their voice, and send you the file. They don't need the access code."),
+    byF, useF, h("button", { class: "go wide", onclick: share }, "Share invite link"),
+    h("p", { class: "dim" }, "Adults only. Anyone under 18 has to be scanned in person with a parent there. A body scan also needs a second person, so do that one together."),
+    h("button", { class: "wide", onclick: home }, "Back"));
+}
+
 // ---------- consent ----------
 
-function consentScreen() {
+const consentScreen = () => consent(false);
+const selfConsentScreen = () => consent(true);
+
+function consent(self) {
   const field = (label, props = {}) => {
     const input = h("input", { type: "text", autocomplete: "off", ...props });
     return [input, h("label", { class: "field" }, h("span", {}, label), input)];
@@ -198,10 +253,12 @@ function consentScreen() {
     const input = h("input", { type: "checkbox", checked: on });
     return [input, h("label", { class: "check" }, input, label)];
   };
-  const [name, nameF] = field("Name for the files");
-  const [height, heightF] = field("Height in cm, exactly as they will be scanned: same shoes, same hair. Barefoot is best. Stand against a wall, rest a book flat on the head, measure from the floor to the book", { type: "number", inputMode: "decimal", step: "0.1" });
+  const [name, nameF] = field(self ? "First name or nickname, for the files" : "Name for the files");
+  const [creator, creatorF] = field("Who this is for (person or group)", { value: invite?.by ?? "", readOnly: !!invite });
+  const [height, heightF] = field(self ? "Your height, like 5'10\" or 178 cm"
+    : "Height, like 5'10\" or 178 cm, exactly as they will be scanned: same shoes, same hair. Barefoot is best. Stand against a wall, rest a book flat on the head, measure from the floor to the book");
   const [clothes, clothesF] = field("What they are wearing");
-  const [use, useF] = field("What this is for (which games)");
+  const [use, useF] = field("What this is for (which games)", self && invite ? { value: invite.use, readOnly: true } : {});
   const [body, bodyC] = check("Scan my body");
   const [face, faceC] = check("Scan my face");
   const [voice, voiceC] = check("Record my voice");
@@ -227,29 +284,33 @@ function consentScreen() {
   const sync = () => {
     if (!voice.checked) ai.checked = false;
     ai.disabled = !voice.checked;
-    guardianF.hidden = adult.checked;
-    signLabel.textContent = adult.checked ? "Sign here" : "Parent or guardian signs here";
+    guardianF.hidden = self || adult.checked;
+    signLabel.textContent = self || adult.checked ? "Sign here" : "Parent or guardian signs here";
   };
   [voice, adult].forEach((x) => x.addEventListener("change", sync));
   sync();
 
   const save = attempt(async () => {
     if (points < 8) throw new Error("A signature is needed.");
-    const cm = parseFloat(height.value);
+    const tall = parseHeight(height.value);
+    if (tall === null && height.value.trim()) throw new Error("Write the height like 5'10\" or 178 cm.");
     const made = await api("POST", "people", JSON.stringify({
-      display_name: name.value, height_m: Number.isFinite(cm) ? cm / 100 : null, clothing_note: clothes.value, use_note: use.value,
+      display_name: name.value, height_m: tall, self, creator_name: self ? creator.value : "", clothing_note: clothes.value, use_note: use.value,
       subject_name: full.value, is_adult: adult.checked, guardian_name: adult.checked ? null : guardian.value,
       scopes: { body_likeness: body.checked, face_likeness: face.checked, voice_recording: voice.checked, voice_synthesis: ai.checked },
-      statement_version: CONSENT_VERSION, statement_text: CONSENT_TEXT, device: /iPhone/.test(navigator.userAgent) ? "iPhone" : "browser",
+      statement_version: self ? `self-${CONSENT_VERSION}` : CONSENT_VERSION, statement_text: self ? SELF_CONSENT_TEXT : CONSENT_TEXT, device: /iPhone/.test(navigator.userAgent) ? "iPhone" : "browser",
       os_version: navigator.userAgent.match(/Version\/([\d.]+)/)?.[1] ?? "", signature_png: pad.toDataURL("image/png").split(",")[1],
     }));
     await person(made.id);
   });
 
   menu(
-    h("h1", {}, "New person"), h("h2", {}, "You fill this in"), nameF, heightF, clothesF, useF,
-    h("h2", {}, "Now hand the phone to them"), h("p", { class: "statement" }, CONSENT_TEXT),
-    bodyC, faceC, voiceC, aiC, fullF, adultC, guardianF, signLabel, pad,
+    ...(self
+      ? [h("h1", {}, "Scan yourself"), h("h2", {}, "About you"), nameF, heightF,
+        h("h2", {}, "What you agree to"), h("p", { class: "statement" }, SELF_CONSENT_TEXT), creatorF, useF, h("h2", {}, "You choose")]
+      : [h("h1", {}, "New person"), h("h2", {}, "You fill this in"), nameF, heightF, clothesF, useF,
+        h("h2", {}, "Now hand the phone to them"), h("p", { class: "statement" }, CONSENT_TEXT), bodyC]),
+    faceC, voiceC, aiC, fullF, adultC, guardianF, signLabel, pad,
     h("div", { class: "row" }, h("button", { class: "wide", onclick: wipe }, "Clear signature")),
     h("button", { class: "go wide", onclick: save }, "Agree and start"),
     h("button", { class: "wide", onclick: home }, "Cancel"),
@@ -261,14 +322,14 @@ function consentScreen() {
 const person = attempt(async (id) => {
   const s = await api("GET", `people/${id}`);
   const yes = s.scopes;
-  const portraits = PORTRAITS.filter(([p]) => (p.startsWith("face_") ? yes.face_likeness : yes.body_likeness && (yes.face_likeness || p === "back")));
+  const portraits = s.self ? SELF_PORTRAITS.filter(() => yes.face_likeness) : PORTRAITS.filter(([p]) => (p.startsWith("face_") ? yes.face_likeness : yes.body_likeness && (yes.face_likeness || p === "back")));
   const row = (n, title, note, ok, go) => h("button", { class: `item module m${n}`, disabled: !ok, onclick: go },
-    h("b", {}, `0${n}`), h("span", {}, title, h("small", {}, ok ? note : "They did not agree to this")), "›");
+    h("b", {}, `0${s.self ? n - 1 : n}`), h("span", {}, title, h("small", {}, ok ? note : s.self ? "You left this off" : "They did not agree to this")), "›");
   const count = (k) => s.done[k].length;
   menu(
     h("h1", {}, s.name),
-    row(1, "Body scan", `${count("body")} of about 72 photos`, yes.body_likeness, () => orbit(s, "body")),
-    row(2, "Head scan", `${count("head")} of about 45 photos`, yes.face_likeness, () => orbit(s, "head")),
+    s.self ? null : row(1, "Body scan", `${count("body")} of about 72 photos`, yes.body_likeness, () => orbit(s, "body")),
+    row(2, "Head scan", `${count("head")} of about ${s.self ? 33 : 45} photos`, yes.face_likeness, () => orbit(s, "head")),
     row(3, "Portraits", `${count("portraits")} of ${portraits.length} photos`, portraits.length > 0, () => poses(s, "portraits", portraits)),
     row(4, "Expressions", `${new Set(s.done.expressions.map((f) => f.pass)).size} of ${EXPRESSIONS.length} faces`, yes.face_likeness, () => poses(s, "expressions", EXPRESSIONS)),
     row(5, "Voice script", `${Object.keys(s.voice.takes).length} of ${script.lines.length} lines`, yes.voice_recording, () => voiceScreen(s)),
@@ -283,22 +344,22 @@ const person = attempt(async (id) => {
             h("button", { class: "go wide", onclick: home }, "Done"));
         } finally { e.target.disabled = false; }
       }),
-    }, PHONE ? "Save to a file" : "Finish and save"),
+    }, s.self ? `Send to ${s.creator}` : PHONE ? "Save to a file" : "Finish and save"),
     h("button", { class: "wide", onclick: home }, "Back"),
     h("button", {
       class: "wide", onclick: attempt(async () => {
         const where = PHONE ? "this phone? If you haven't saved the file, the scan is gone for good. Files you saved stay" : "the PC? This can't be undone";
-        if (!await ask(`Delete everything of ${s.name} from ${where}.`, "Delete")) return;
+        if (!await ask(`Delete ${s.self ? "your whole scan" : `everything of ${s.name}`} from ${where}.`, "Delete")) return;
         await api("DELETE", `people/${id}`);
         await home();
       }),
-    }, "Delete this person"),
+    }, s.self ? "Delete my scan" : "Delete this person"),
   );
 });
 
 /** Turns a scan into one or more zip files for the Files app. */
 async function saveScreen(s) {
-  const plan = await store.planExport(s.id);
+  const plan = await store.planExport(s.id, s.self ? 90e6 : 150e6); // Smaller parts are easier to send in a message.
   const status = h("p", { role: "status" }), bar = h("progress", { max: 1 }), actions = h("div", {});
   let url;
   const free = () => { if (url) URL.revokeObjectURL(url); url = null; };
@@ -313,19 +374,20 @@ async function saveScreen(s) {
     status.textContent = `${name} is ready (${Math.max(1, Math.round(blob.size / 1e6))} MB).`;
     const after = h("button", {
       class: "wide", hidden: true, onclick: plan.done ? attempt(async () => { await store.markSaved(s.id); await home(); }) : next,
-    }, plan.done ? "It's in Files, I'm done" : "It's in Files, make the next part");
+    }, s.self ? (plan.done ? "I sent it, done" : "I sent it, make the next part") : plan.done ? "It's in Files, I'm done" : "It's in Files, make the next part");
     // The share sheet lets the person pick the folder. Not every browser has it, so a plain download stays available.
     const file = new File([blob], name, { type: "application/zip" }), sharing = navigator.canShare?.({ files: [file] });
     actions.replaceChildren(...[
       sharing ? h("button", { class: "go wide", onclick: attempt(async () => {
         try { await navigator.share({ files: [file] }); after.hidden = false; } catch (e) { if (e.name !== "AbortError") throw e; }
-      }) }, "Save this file") : null,
+      }) }, s.self ? "Send this file" : "Save this file") : null,
       h("a", { class: sharing ? "button wide" : "button go wide", href: url, download: name, onclick: () => { after.hidden = false; } }, sharing ? "Download instead" : "Save this file"),
       after,
     ].filter(Boolean));
   });
-  menu(h("h1", {}, "Save to a file"),
-    h("div", { class: "statement" }, h("b", {}, "Keep it private: "), "choose Save to Files, then On My iPhone. A folder under iCloud Drive gets uploaded to your own Apple account."),
+  menu(h("h1", {}, s.self ? `Send to ${s.creator}` : "Save to a file"),
+    s.self ? h("div", { class: "statement" }, h("b", {}, "How to send it: "), `use AirDrop if you're together, or Messages if not. If the file is too big, save it to Files and share it from there with ${s.creator} only. This file has your face and voice in it, so never post it publicly.`)
+      : h("div", { class: "statement" }, h("b", {}, "Keep it private: "), "choose Save to Files, then On My iPhone. A folder under iCloud Drive gets uploaded to your own Apple account."),
     status, bar, actions,
     h("p", { class: "dim" }, "The scan also stays here until you delete it. The file isn't locked with a password, so only share it with people who should have it."),
     h("button", { class: "wide", onclick: () => person(s.id) }, "Back"));
@@ -338,16 +400,17 @@ async function saveScreen(s) {
 const camera = {
   stream: null, still: null, options: undefined, whiteBalanceLocked: false,
 
-  async open(video) {
+  async open(video, front = false) {
     if (!navigator.mediaDevices?.getUserMedia) throw new Error("Safari is not allowing the camera on this page. Use the iPhone Camera button below.");
     const want = (extra) => navigator.mediaDevices.getUserMedia({ audio: false, video: { width: { ideal: 4032 }, height: { ideal: 3024 }, ...extra } });
-    this.stream = await want({ facingMode: { ideal: "environment" } });
+    this.stream = await want({ facingMode: { ideal: front ? "user" : "environment" } });
     // The combined camera can switch lenses in the middle of a scan. The plain back camera can't.
-    const plain = (await navigator.mediaDevices.enumerateDevices()).find((d) => d.kind === "videoinput" && /^back camera$/i.test(d.label));
+    const plain = !front && (await navigator.mediaDevices.enumerateDevices()).find((d) => d.kind === "videoinput" && /^back camera$/i.test(d.label));
     if (plain && this.stream.getVideoTracks()[0].getSettings().deviceId !== plain.deviceId) {
       this.close();
       this.stream = await want({ deviceId: { exact: plain.deviceId } });
     }
+    video.classList.toggle("mirror", front); // Only the preview. Saved photos are not mirrored.
     video.srcObject = this.stream;
     await video.play();
     this.video = video;
@@ -390,6 +453,24 @@ const camera = {
   },
 };
 
+/** Short beeps, for when you can't see the screen. Never used while recording. */
+const tick = {
+  context: null,
+  open() { this.context ??= new AudioContext(); this.context.resume().catch(() => {}); },
+  play(times) {
+    if (!this.context) return;
+    for (let i = 0; i < times; i += 1) {
+      const at = this.context.currentTime + i * 0.14, o = new OscillatorNode(this.context, { frequency: 1320 }), g = new GainNode(this.context, { gain: 0 });
+      g.gain.setValueAtTime(0.25, at);
+      g.gain.exponentialRampToValueAtTime(0.001, at + 0.1);
+      o.connect(g).connect(this.context.destination);
+      o.start(at);
+      o.stop(at + 0.11);
+    }
+  },
+  close() { this.context?.close().catch(() => {}); this.context = null; },
+};
+
 /** A button that opens the iPhone's own camera or photo library. It always gives full-quality pictures. */
 function picker(label, { many = false }, onFiles) {
   const input = h("input", { type: "file", accept: "image/jpeg", multiple: many });
@@ -406,7 +487,7 @@ const lowQuality = (size) => (size[0] * size[1] < 6e6
 
 function orbit(s, section) {
   const body = section === "body";
-  const cover = body ? Coverage.body() : Coverage.head();
+  const cover = body ? Coverage.body() : s.self ? Coverage.selfie() : Coverage.head();
   const steady = new Steady();
   const sharp = s.done[section].map((f) => f.sharpness);
   let saved = s.done[section].length, running = false, shooting = false, isSteady = false, now = null, sensors = false, closed = false;
@@ -442,7 +523,7 @@ function orbit(s, section) {
   const onTurn = (e) => {
     if (e.alpha == null) return;
     sensors = true;
-    now = cameraDirection(e.alpha, e.beta, e.gamma);
+    now = (s.self ? frontCameraDirection : cameraDirection)(e.alpha, e.beta, e.gamma);
     if (running) step();
     else drawDial(dial, cover, now);
   };
@@ -452,6 +533,7 @@ function orbit(s, section) {
   };
 
   async function begin() {
+    tick.open();
     // Safari only asks for motion access straight after a tap.
     if (typeof DeviceMotionEvent !== "undefined" && DeviceMotionEvent.requestPermission) {
       const answer = await DeviceMotionEvent.requestPermission();
@@ -485,6 +567,7 @@ function orbit(s, section) {
       const blob = await camera.shoot();
       stage.classList.add("flash");
       setTimeout(() => stage.classList.remove("flash"), 90);
+      if (s.self) tick.play(cell && cover.ringCount(cell.ring) >= cover.bins ? 3 : 1);
       send(blob, {
         pass: cell ? cover.rings[cell.ring].name : "free", bin: cell?.bin, heading_deg: where?.heading, elevation_deg: where?.elevation,
         timestamp_s: performance.now() / 1000, white_balance_locked: camera.whiteBalanceLocked,
@@ -501,7 +584,7 @@ function orbit(s, section) {
     const cell = cover.cell(now.heading, now.elevation);
     drawDial(dial, cover, now);
     if (cover.done) { stop(); say.textContent = "All angles done"; return; }
-    if (!cell) say.textContent = "Too high or too low";
+    if (!cell) say.textContent = s.self ? "Far enough. Come back toward the middle" : "Too high or too low";
     else if (cover.has(cell)) say.textContent = hint(cell);
     else if (shooting) say.textContent = "Hold still";
     else if (isSteady) { say.textContent = "Hold still"; shoot(cell); }
@@ -509,6 +592,11 @@ function orbit(s, section) {
   }
 
   function hint(cell) {
+    if (s.self) {
+      if (cover.ringCount(cell.ring) < cover.bins) return "Got it. Move a little to the side, then stop";
+      const left = cover.rings.findIndex((_, i) => cover.ringCount(i) < cover.bins);
+      return ["Now hold it low, looking up at you", "Now hold it level with your eyes", "Now hold it high, looking down at you"][left];
+    }
     if (cover.ringCount(cell.ring) < cover.bins) return "Got it. Small step sideways, then stop";
     const next = cover.rings.findIndex((_, i) => cover.ringCount(i) < cover.bins);
     return next > cell.ring ? "This circle is done. Raise the phone, point it down at them" : "This circle is done. Lower the phone, point it up at them";
@@ -520,10 +608,12 @@ function orbit(s, section) {
     h("h1", {}, body ? "Body scan" : "Head scan"),
     h("p", { class: "dim" }, body
       ? "They stand frozen: feet shoulder width apart, arms out about 45 degrees, fingers slightly spread. You circle them about 2 m away, with the circle on their belly button. Go around three times: knee height, chest height, then above their head pointing down. Try to finish in 90 seconds."
+      : s.self ? "Hold the phone at arm's length, upright, and keep your head completely still. Eyes open, mouth closed. Move only the phone: from straight ahead, sweep slowly to one side, back, and to the other side, as far as you can reach. Stop after each small step. It beeps for every photo, and three times when a sweep is complete. Do it level, then from low, then from high."
       : "They sit frozen and look at one spot. You circle about 50 cm away, with the circle on their nose. Go around three times: from below, level, then from above."),
     stage, info, warn, main, manual,
-    picker("Use photos from the iPhone Camera app", { many: true }, (files) => files.forEach((f) => send(f, { pass: "free" }, null))),
-    h("p", { class: "dim" }, "Room tips: soft light, no flash, posters or furniture in view, no mirrors. Fitted clothes with a pattern work best. Plain black and shiny clothes fail."),
+    s.self ? null : picker("Use photos from the iPhone Camera app", { many: true }, (files) => files.forEach((f) => send(f, { pass: "free" }, null))),
+    h("p", { class: "dim" }, s.self ? "Soft, even light on your face. No glasses, hats or headphones. If you can't reach every angle, tap Stop and go Back. What you have is saved."
+      : "Room tips: soft light, no flash, posters or furniture in view, no mirrors. Fitted clothes with a pattern work best. Plain black and shiny clothes fail."),
     saved ? h("button", {
       class: "wide", onclick: attempt(async () => {
         if (!await ask("Delete these photos and start over?", "Delete them")) return;
@@ -541,13 +631,14 @@ function orbit(s, section) {
     removeEventListener("devicemotion", onMove);
     outbox.listeners.delete(refresh);
     camera.close();
+    tick.close();
     keepAwake(false);
   };
   refresh();
-  camera.open(video).then(() => {
+  camera.open(video, s.self).then(() => {
     if (closed) return camera.close();
     main.disabled = false;
-    say.textContent = "Tap Start, then take the first photo from the front";
+    say.textContent = s.self ? "Look straight at the phone, then tap Start" : "Tap Start, then take the first photo from the front";
   }).catch((e) => { say.textContent = e.name === "NotAllowedError" ? "Camera access was refused. Reload the page and tap Allow." : e.message; });
 }
 
@@ -555,11 +646,12 @@ function drawDial(canvas, cover, now) {
   const g = canvas.getContext("2d");
   g.clearRect(0, 0, 260, 260);
   const here = now && cover.cell(now.heading, now.elevation);
-  const step = 2 * Math.PI / cover.bins, band = 120 / (cover.rings.length + 1);
+  const step = cover.arc < 360 ? cover.arc * Math.PI / 180 / (cover.bins - 1) : 2 * Math.PI / cover.bins, first = cover.arc < 360 ? (cover.bins - 1) / 2 : 0;
+  const band = 120 / (cover.rings.length + 1);
   cover.rings.forEach((_, ring) => {
     for (let bin = 0; bin < cover.bins; bin += 1) {
       g.beginPath();
-      g.arc(130, 130, band * (ring + 1.5), step * (bin - 0.44) - Math.PI / 2, step * (bin + 0.44) - Math.PI / 2);
+      g.arc(130, 130, band * (ring + 1.5), step * (bin - first - 0.44) - Math.PI / 2, step * (bin - first + 0.44) - Math.PI / 2);
       g.lineWidth = band * 0.75;
       g.strokeStyle = here && here.ring === ring && here.bin === bin ? "#ffb52e" : cover.has({ ring, bin }) ? "#3df0a0" : "#ffffff66";
       g.stroke();
@@ -596,7 +688,15 @@ function poses(s, section, list) {
     class: "go wide", disabled: true, onclick: attempt(async () => {
       if (busy) return;
       busy = true;
-      try { send(await camera.shoot()); } finally { busy = false; }
+      try {
+        if (s.self) { // Time to get into position: some of these are taken facing away from the screen.
+          tick.open();
+          for (let n = 3; n > 0 && !closed; n -= 1) { take.textContent = `${n}`; tick.play(1); await new Promise((r) => setTimeout(r, 1000)); }
+          if (closed) return;
+        }
+        send(await camera.shoot());
+        if (s.self) tick.play(3);
+      } finally { busy = false; }
     }),
   }, "Take photo");
   const move = (by) => () => { current = Math.max(0, Math.min(list.length - 1, current + by)); refresh(); };
@@ -604,15 +704,15 @@ function poses(s, section, list) {
   show(
     h("h1", {}, section === "portraits" ? "Portraits" : "Expressions"),
     h("p", { class: "dim" }, section === "portraits"
-      ? "Step back: about 2.5 m for whole body, 1 m for the head. Too close bends proportions."
+      ? s.self ? "Stand the phone upright on something at eye level, about 1 m away. Too close bends proportions. Each photo has a 3 second countdown, and three beeps mean it's taken." : "Step back: about 2.5 m for whole body, 1 m for the head. Too close bends proportions."
       : "Fill most of the frame with the head from about 60 cm. Keep the head in the same place for all of them."),
-    stage, info, warn, take, picker("Take it with the iPhone Camera", {}, (files) => files.forEach(send)),
+    stage, info, warn, take, s.self ? null : picker("Take it with the iPhone Camera", {}, (files) => files.forEach(send)),
     h("div", { class: "row" }, h("button", { onclick: move(-1) }, "Previous"), h("button", { onclick: move(1) }, "Next")),
     h("button", { class: "wide", onclick: attempt(async () => { await outbox.empty(); await person(s.id); }) }, "Back"),
   );
-  leave = () => { closed = true; outbox.listeners.delete(refresh); camera.close(); };
+  leave = () => { closed = true; outbox.listeners.delete(refresh); camera.close(); tick.close(); };
   refresh();
-  camera.open(video).then(() => { if (closed) camera.close(); else take.disabled = false; })
+  camera.open(video, s.self).then(() => { if (closed) camera.close(); else take.disabled = false; })
     .catch((e) => toast(e.name === "NotAllowedError" ? "Camera access was refused. Reload the page and tap Allow." : e.message));
 }
 
@@ -778,6 +878,9 @@ function lockScreen(lock) {
 if (PHONE) {
   navigator.serviceWorker?.register("./offline.js").catch(() => {});
   const lock = document.querySelector('meta[name="epic-lock"]')?.content;
+  try {
+    invite = JSON.parse(localStorage.getItem("epic-invite"));
+  } catch { /* Storage is off. The first save will say so. */ }
   if (!lock || localStorage.getItem("epic-lock") === lock) home();
   else lockScreen(lock);
 } else if (code) home();
