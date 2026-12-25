@@ -357,10 +357,14 @@ const person = attempt(async (id) => {
         } finally { e.target.disabled = false; }
       }),
     }, s.self ? `Send to ${s.creator}` : PHONE ? "Save to a file" : "Finish and save"),
+    PHONE && yes.face_likeness ? h("button", { class: "wide", disabled: !s.done.head.length, onclick: attempt(async (e) => {
+      e.target.disabled = true;
+      try { await outbox.empty(); await faceScreen(s); } finally { e.target.disabled = false; }
+    }) }, "Face file for Claude (one small file)") : null,
     PHONE ? h("button", { class: "wide", onclick: attempt(async (e) => {
       e.target.disabled = true;
       try { await outbox.empty(); await saveScreen(s, true); } finally { e.target.disabled = false; }
-    }) }, "Save for Claude (files under 25 MB)") : null,
+    }) }, "Everything for Claude, in parts") : null,
     h("button", { class: "wide", onclick: home }, "Back"),
     h("button", {
       class: "wide", onclick: attempt(async () => {
@@ -372,6 +376,29 @@ const person = attempt(async (id) => {
     }, s.self ? "Delete my scan" : "Delete this person"),
   );
 });
+
+/** One small file with only the face photos, to attach in a chat. */
+async function faceScreen(s) {
+  const status = h("p", { role: "status" }, "Packing the face photos. This can take a minute, keep this page open."), bar = h("progress", { max: 1 }), actions = h("div", {});
+  let url, open = true;
+  menu(h("h1", {}, "Face file"), status, bar, actions,
+    h("p", { class: "dim" }, "Only the face photos and your signed consent are in it, no voice. The whole scan stays here at full quality. Share the file only with people who should have it."),
+    h("button", { class: "wide", onclick: () => person(s.id) }, "Back"));
+  leave = () => { open = false; if (url) URL.revokeObjectURL(url); };
+  let made;
+  try { made = await store.faceFile(s.id, 24e6, (f) => { bar.value = f; }); } catch (e) { bar.hidden = true; status.textContent = e.message; return; }
+  if (!open) return;
+  bar.hidden = true;
+  url = URL.createObjectURL(made.blob);
+  status.textContent = `Ready: ${made.photos} photos in one file, ${Math.max(1, Math.round(made.blob.size / 1e6))} MB.`;
+  const file = new File([made.blob], made.name, { type: "application/zip" }), sharing = navigator.canShare?.({ files: [file] });
+  actions.replaceChildren(...[
+    sharing ? h("button", { class: "go wide", onclick: attempt(async () => {
+      try { await navigator.share({ files: [file] }); } catch (e) { if (e.name !== "AbortError") throw e; }
+    }) }, "Save or send this file") : null,
+    h("a", { class: sharing ? "button wide" : "button go wide", href: url, download: made.name }, sharing ? "Download instead" : "Save this file"),
+  ].filter(Boolean));
+}
 
 /** Turns a scan into one or more zip files for the Files app. */
 async function saveScreen(s, claude = false) {
@@ -406,7 +433,7 @@ async function saveScreen(s, claude = false) {
       after,
     ].filter(Boolean));
   });
-  menu(h("h1", {}, claude ? "Save for Claude" : s.self ? `Send to ${s.creator}` : "Save to a file"),
+  menu(h("h1", {}, claude ? "Everything, in parts" : s.self ? `Send to ${s.creator}` : "Save to a file"),
     claude ? h("div", { class: "statement" }, h("b", {}, "For each file: "), "tap Save this file, choose Save to Files, then On My iPhone. When you have them all, attach them in the chat with Claude. Every photo keeps its full quality.")
       : s.self ? h("div", { class: "statement" }, h("b", {}, "How to send it: "), `use AirDrop if you're together, or Messages if not. If the file is too big, save it to Files and share it from there with ${s.creator} only. This file has your face and voice in it, so never post it publicly.`)
       : h("div", { class: "statement" }, h("b", {}, "Keep it private: "), "choose Save to Files, then On My iPhone. A folder under iCloud Drive gets uploaded to your own Apple account."),

@@ -284,3 +284,80 @@ export async function planExport(id, partSize, capped = false) {
     },
   };
 }
+
+/** The photos the face is built from: the sharpest one of each head position. Scans from before there were positions keep all. */
+export function facePhotos(frames) {
+  const best = new Map();
+  for (const f of frames) if (f.pass === "turn" && !(best.get(f.bin)?.sharpness >= f.sharpness)) best.set(f.bin, f);
+  return best.size ? [...best.values()].sort((a, b) => a.bin - b.bin) : frames;
+}
+
+/**
+ * One file under `limit` bytes with only the face photos, small enough to attach in a chat. It is a bundle like any other.
+ * Photos keep all their pixels. When they don't fit, they are compressed again, all by the same amount and no more than needed.
+ */
+export async function faceFile(id, limit, progress) {
+  const { manifest, indexes } = await change(({ get }) => person(get, id), "readonly");
+  const frames = facePhotos(indexes.head?.frames ?? []);
+  if (!frames.length) throw new Error("There are no face photos in this scan yet.");
+  const load = async (path) => {
+    const buffer = await read("files", key(id, path));
+    if (!buffer) throw new Error(`${path} is missing on this phone.`);
+    return buffer;
+  };
+  const signature = manifest.consent.signature_file, signed = signature ? await load(signature) : null;
+  const room = limit - (signed?.byteLength ?? 0) - 60_000 - 2_000 * frames.length; // The lists and the consent.
+  let photos = [], total = 0, quality = null;
+  for (const f of frames) total += (await load(f.image)).byteLength;
+
+  if (total > room) {
+    const canvas = document.createElement("canvas"), g = canvas.getContext("2d");
+    const squeeze = async (f, q) => {
+      const picture = await createImageBitmap(new Blob([await load(f.image)], { type: "image/jpeg" }));
+      if (canvas.width !== picture.width || canvas.height !== picture.height) { canvas.width = picture.width; canvas.height = picture.height; }
+      g.drawImage(picture, 0, 0);
+      picture.close();
+      const blob = await new Promise((ok) => canvas.toBlob(ok, "image/jpeg", q));
+      if (!blob) throw new Error("The phone ran out of memory. Close other apps and try again.");
+      return blob.arrayBuffer();
+    };
+    // Three photos from across the scan tell how much is needed. Then all of them, and once more if that was a bit off.
+    const tries = Array.from({ length: 34 }, (_, i) => (96 - 2 * i) / 100);
+    const some = [...new Set([0, Math.floor(frames.length / 2), frames.length - 1])].map((i) => frames[i]);
+    let at = 0;
+    for (let end = tries.length - 1; at < end;) {
+      const middle = Math.floor((at + end) / 2);
+      let size = 0;
+      for (const f of some) size += (await squeeze(f, tries[middle])).byteLength;
+      if (size / some.length * frames.length < room * 0.95) end = middle;
+      else at = middle + 1;
+    }
+    for (; ; at += 1) {
+      if (at === tries.length) throw new Error("These photos don't fit into one file. Use the button for everything in parts instead.");
+      quality = tries[at];
+      photos = [];
+      total = 0;
+      for (const f of frames) {
+        const buffer = await squeeze(f, quality);
+        photos.push(buffer);
+        total += buffer.byteLength;
+        progress(photos.length / frames.length);
+        if (total > room) break;
+      }
+      if (total <= room) break;
+    }
+    canvas.width = canvas.height = 0; // Safari holds on to the memory otherwise.
+  } else for (const f of frames) photos.push(await load(f.image));
+
+  const json = (x) => new TextEncoder().encode(JSON.stringify(x)).buffer, zip = new Zip(), sums = [];
+  const put = async (path, buffer) => { sums.push([path, await sha256(buffer)]); zip.add(`${id}/${path}`, buffer); };
+  await put("manifest.json", json({ ...manifest, sections: { head: { ...manifest.sections.head, count: frames.length } } }));
+  if (signed) await put(signature, signed);
+  await put("head/frames.json", json({ ...indexes.head, frames: frames.map((f) => (quality ? { ...f, recompressed: quality } : f)) }));
+  for (const [i, f] of frames.entries()) await put(f.image, photos[i]);
+  sums.sort(([a], [b]) => (a < b ? -1 : 1));
+  zip.add(`${id}/files.sha256`, new TextEncoder().encode(sums.map(([p, s]) => `${s}  ${p}\n`).join("")).buffer);
+  const blob = zip.blob();
+  if (blob.size > limit) throw new Error("This came out too big for one file. Use the button for everything in parts instead.");
+  return { name: `${id}_face.zip`, blob, photos: frames.length, quality };
+}
