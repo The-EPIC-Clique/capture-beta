@@ -1,0 +1,272 @@
+// Phone-only storage. Answers the same requests as server.py, but keeps everything in this browser on this phone.
+// There is no upload code here, and the page's own rules (see build_phone.py) stop it from contacting any address.
+
+import { Zip, cleanJpeg, measureWav, sha256, sharpnessOf } from "./files.js";
+import script from "./script.js";
+
+const VERSION = "0.3.0";
+const PART_SIZE = 150e6;
+const SCOPES = ["body_likeness", "face_likeness", "voice_recording", "voice_synthesis"];
+const NEEDS = { body: "body_likeness", head: "face_likeness", expressions: "face_likeness" };
+
+let opened;
+function db() {
+  opened ??= new Promise((ok, no) => {
+    const r = indexedDB.open("epic-capture", 1);
+    r.onupgradeneeded = () => { r.result.createObjectStore("people", { keyPath: "id" }); r.result.createObjectStore("files"); };
+    r.onsuccess = () => ok(r.result);
+    r.onerror = () => { opened = undefined; no(new Error("This browser won't store files. Turn off Private Browsing and reload.")); };
+  });
+  return opened;
+}
+
+/** One all-or-nothing change. If Safari closes in the middle, the last finished photo or line is still intact. */
+async function change(fn, mode = "readwrite") {
+  const t = (await db()).transaction(["people", "files"], mode, { durability: "strict" });
+  const done = new Promise((ok, no) => {
+    t.oncomplete = ok;
+    t.onabort = t.onerror = () => no(t.error?.name === "QuotaExceededError"
+      ? new Error("This phone is out of space for scans. Save finished people to a file, delete them here, and try again.")
+      : t.error ?? new Error("The phone could not save that. Try again."));
+  });
+  const get = (store, key) => new Promise((ok, no) => { const r = t.objectStore(store).get(key); r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
+  let result;
+  try { result = await fn({ people: t.objectStore("people"), files: t.objectStore("files"), get }); } catch (e) { done.catch(() => {}); try { t.abort(); } catch { /* Already over. */ } throw e; }
+  await done;
+  return result;
+}
+
+const read = (store, key) => change(({ get }) => get(store, key), "readonly");
+const key = (id, path) => `${id}/${path}`;
+const range = (id) => IDBKeyRange.bound(`${id}/`, `${id}/\uffff`);
+const now = () => new Date().toISOString().replace(/\.\d+/, "");
+const number = (x) => (Number.isFinite(x) ? x : null);
+
+async function person(get, id) {
+  const p = await get("people", id);
+  if (!p) throw new Error("This person is no longer on this phone.");
+  return p;
+}
+
+function allowed(scopes, section, pass) {
+  if (section !== "portraits") return scopes[NEEDS[section]];
+  return pass.startsWith("face_") ? scopes.face_likeness : scopes.body_likeness && (scopes.face_likeness || pass === "back");
+}
+
+/** JPEGs pass through untouched. Anything else the browser can show (PNG, HEIC) is saved again as a JPEG. */
+async function asJpeg(blob) {
+  const data = await blob.arrayBuffer(), [a, b] = new Uint8Array(data);
+  if (a === 0xff && b === 0xd8) return data;
+  const image = await createImageBitmap(blob), c = document.createElement("canvas");
+  c.width = image.width; c.height = image.height;
+  c.getContext("2d").drawImage(image, 0, 0);
+  image.close();
+  const made = await new Promise((ok) => c.toBlob(ok, "image/jpeg", 0.95));
+  if (!made) throw new Error("That picture is too big to convert. Use JPEG: iPhone Settings, Camera, Formats, Most Compatible.");
+  return made.arrayBuffer();
+}
+
+async function measureSharpness(bytes) {
+  const image = await createImageBitmap(new Blob([bytes], { type: "image/jpeg" }), { resizeWidth: 800, resizeQuality: "medium" });
+  const c = document.createElement("canvas");
+  c.width = image.width; c.height = image.height;
+  const g = c.getContext("2d", { willReadFrequently: true });
+  g.drawImage(image, 0, 0);
+  image.close();
+  return Math.round(sharpnessOf(g.getImageData(0, 0, c.width, c.height).data, c.width, c.height) * 100) / 100;
+}
+
+const slug = (s) => s.normalize("NFKD").toLowerCase().replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 24).replace(/-+$/, "") || "subject";
+
+const routes = {
+  async "GET start"() {
+    const all = await change(({ people }) => new Promise((ok, no) => { const r = people.getAll(); r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); }), "readonly");
+    all.sort((a, b) => b.manifest.created_at.localeCompare(a.manifest.created_at));
+    return { script, people: all.map((p) => ({ id: p.id, name: p.manifest.subject.display_name, finished: !!p.saved_at, scopes: p.manifest.consent.scopes })) };
+  },
+
+  async "POST people"(_, body) {
+    const b = JSON.parse(body), text = (k) => String(b[k] ?? "").trim().slice(0, 500);
+    const scopes = Object.fromEntries(SCOPES.map((k) => [k, b.scopes?.[k] === true]));
+    scopes.voice_synthesis &&= scopes.voice_recording;
+    if (!text("display_name") || !text("subject_name") || !text("use_note")) throw new Error("Fill in both names and what the scans are for.");
+    if (!Object.values(scopes).some(Boolean)) throw new Error("Nothing was agreed to.");
+    if (b.is_adult !== true && !text("guardian_name")) throw new Error("A parent or guardian must sign.");
+    if (b.height_m != null && !(b.height_m >= 0.5 && b.height_m <= 2.6)) throw new Error("Height must be between 50 and 260 cm.");
+    if (b.height_m == null && (scopes.body_likeness || scopes.face_likeness)) throw new Error("Height is needed. It is the only thing that gives the model its real size.");
+    const signature = Uint8Array.from(atob(b.signature_png), (c) => c.charCodeAt(0)).buffer;
+    const created = now(), id = `${slug(text("display_name"))}_${created.replace(/[-:Z]/g, "").replace("T", "-")}`;
+    const manifest = {
+      format: "epic-capture-bundle", format_version: "1.1", bundle_id: crypto.randomUUID(), created_at: created,
+      app: { name: "EPIC Capture Web", version: VERSION, build: "phone" },
+      device: { model_id: b.device || "browser", os_version: b.os_version || "", has_lidar: false, has_truedepth: false }, units: "meters",
+      subject: { slug: slug(text("display_name")), display_name: text("display_name"), height_m: b.height_m ?? null, clothing_note: text("clothing_note") },
+      consent: {
+        statement_version: text("statement_version"), statement_text: b.statement_text, subject_name: text("subject_name"), is_adult: b.is_adult === true,
+        guardian_name: text("guardian_name") || null, scopes, use_note: text("use_note"), signed_at: created, signature_file: "consent/signature.png", spoken_file: null,
+      },
+      sections: {},
+    };
+    await change(({ people, files }) => { people.add({ id, manifest, indexes: {}, saved_at: null }); files.put(signature, key(id, "consent/signature.png")); });
+    navigator.storage?.persist?.().catch(() => {});
+    return { id };
+  },
+
+  async "GET people/:id"([id]) {
+    const { manifest, indexes } = await change(({ get }) => person(get, id), "readonly");
+    const frames = (s) => (indexes[s]?.frames ?? []).map((f) => ({ id: f.id, pass: f.pass, bin: f.bin, sharpness: f.sharpness }));
+    return {
+      id, name: manifest.subject.display_name, scopes: manifest.consent.scopes,
+      done: { body: frames("body"), head: frames("head"), expressions: frames("expressions"), portraits: (indexes.portraits?.shots ?? []).map((s) => s.id) },
+      voice: {
+        noise_floor_dbfs: indexes.voice?.noise_floor_dbfs ?? null,
+        takes: Object.fromEntries((indexes.voice?.takes ?? []).filter((t) => t.selected).map((t) => [t.line_id, t])),
+      },
+    };
+  },
+
+  async "DELETE people/:id"([id]) {
+    await change(({ people, files }) => { people.delete(id); files.delete(range(id)); });
+    return { deleted: id };
+  },
+
+  async "POST people/:id/photo/:section"([id, section], blob, info) {
+    const { bytes, ...lens } = cleanJpeg(await asJpeg(blob));
+    const sharpness = await measureSharpness(bytes);
+    const size = [lens.width, lens.height];
+    const f = lens.focal35 ? lens.focal35 / 43.2666 * Math.hypot(...size) : null;
+    const intrinsics = f ? [f, f, size[0] / 2, size[1] / 2] : null, intrinsics_source = f ? "approximate" : "none";
+    return change(async ({ get, people, files }) => {
+      const p = await person(get, id);
+      if (!allowed(p.manifest.consent.scopes, section, info.pass)) throw new Error("They did not agree to this.");
+      let name;
+      if (section === "portraits") {
+        const index = (p.indexes.portraits ??= { shots: [] });
+        name = info.pass;
+        index.shots = index.shots.filter((s) => s.id !== name);
+        index.shots.push({ id: name, image: `portraits/images/${name}.jpg`, image_size: size, intrinsics, intrinsics_source, upright_rotation_cw_deg: lens.upright, distance_m: null, depth: null });
+        p.manifest.sections.portraits = { index: "portraits/portraits.json", count: index.shots.length };
+      } else {
+        const index = (p.indexes[section] ??= { section, camera: "rear_wide", pose_space: "none", exposure_locked: false, white_balance_locked: false, frames: [] });
+        name = String(Math.max(-1, ...index.frames.map((x) => Number(x.id))) + 1).padStart(6, "0");
+        index.white_balance_locked ||= info.white_balance_locked === true;
+        index.frames.push({
+          id: name, pass: info.pass, timestamp_s: number(info.timestamp_s) ?? 0, image: `${section}/images/${name}.jpg`, image_size: size, intrinsics, intrinsics_source,
+          camera_to_pose_space: null, upright_rotation_cw_deg: lens.upright, exposure_ms: lens.exposure ? lens.exposure * 1000 : null, iso: lens.iso, tracking: "none",
+          sharpness, heading_deg: number(info.heading_deg), elevation_deg: number(info.elevation_deg), bin: info.bin ?? null, depth: null, face: null,
+        });
+        p.manifest.sections[section] = { index: `${section}/frames.json`, count: index.frames.length };
+      }
+      p.saved_at = null;
+      files.put(bytes.buffer, key(id, `${section}/images/${name}.jpg`));
+      people.put(p);
+      return { id: name, size, sharpness };
+    });
+  },
+
+  async "DELETE people/:id/photo/:section/:photo"([id, section, photo]) {
+    return change(async ({ get, people, files }) => {
+      const p = await person(get, id), index = p.indexes[section];
+      const gone = (index?.frames ?? []).filter((f) => photo === "all" || f.id === photo);
+      if (!gone.length) return { deleted: 0 };
+      index.frames = index.frames.filter((f) => !gone.includes(f));
+      gone.forEach((f) => files.delete(key(id, f.image)));
+      if (index.frames.length) p.manifest.sections[section].count = index.frames.length;
+      else delete p.manifest.sections[section];
+      p.saved_at = null;
+      people.put(p);
+      return { deleted: gone.length };
+    });
+  },
+
+  async "POST people/:id/voice"([id], wav, info) {
+    const { count, ...levels } = measureWav(wav);
+    if (count < 4800) throw new Error("The recording is empty. Record it again.");
+    return change(async ({ get, people, files }) => {
+      const p = await person(get, id);
+      if (!p.manifest.consent.scopes.voice_recording) throw new Error("They did not agree to this.");
+      const index = (p.indexes.voice ??= {
+        sample_rate_hz: 48000, channels: 1, bit_depth: 24, script_file: "voice/script.json", input_device: "", processing: "none",
+        room_tone_file: null, noise_floor_dbfs: null, takes: [],
+      });
+      Object.assign(index, { input_device: info.input_device || "browser microphone", processing: info.raw ? "none" : "browser", track_settings: info.track_settings });
+      let result, path;
+      if (info.line_id === "room_tone") {
+        path = "voice/room_tone.wav";
+        Object.assign(index, { room_tone_file: path, noise_floor_dbfs: levels.rms_dbfs });
+        result = { noise_floor_dbfs: levels.rms_dbfs };
+      } else {
+        const same = index.takes.filter((t) => t.line_id === info.line_id), take = Math.max(0, ...same.map((t) => t.take)) + 1;
+        same.forEach((t) => { t.selected = false; });
+        path = `voice/takes/${info.line_id}_t${String(take).padStart(2, "0")}.wav`;
+        result = { line_id: info.line_id, take, file: path, selected: true, duration_s: Math.round(count / 48) / 1000, ...levels, recorded_at: now() };
+        index.takes.push(result);
+      }
+      const lines = index.takes.filter((t) => t.selected).length;
+      if (lines) p.manifest.sections.voice = { index: "voice/index.json", count: lines };
+      p.saved_at = null;
+      files.put(wav, key(id, path));
+      people.put(p);
+      return result;
+    });
+  },
+};
+
+export { sha256 };
+
+export async function local(method, path, body, info = {}) {
+  const parts = path.split("/");
+  for (const [route, fn] of Object.entries(routes)) {
+    const [m, pattern] = route.split(" "), want = pattern.split("/");
+    if (m === method && want.length === parts.length && want.every((w, i) => w.startsWith(":") || w === parts[i])) {
+      return fn(parts.filter((_, i) => want[i].startsWith(":")), body, info);
+    }
+  }
+  throw new Error("Unknown request.");
+}
+
+export const markSaved = (id) => change(async ({ get, people }) => { const p = await person(get, id); p.saved_at = now(); people.put(p); });
+
+/** Plans the zip files for a person. Big scans are split so the phone never has to hold them whole. */
+export async function planExport(id) {
+  const { manifest, indexes } = await change(({ get }) => person(get, id), "readonly");
+  if (!Object.keys(manifest.sections).length) throw new Error("There is nothing to save yet.");
+  const json = (x) => new TextEncoder().encode(JSON.stringify(x)).buffer;
+  const small = new Map([["manifest.json", json(manifest)]]);
+  for (const [name, index] of Object.entries(indexes)) {
+    if (manifest.sections[name]) small.set(manifest.sections[name].index, json(index));
+  }
+  if (manifest.sections.voice) small.set("voice/script.json", json(script));
+  const listed = [
+    manifest.consent.signature_file, indexes.voice?.room_tone_file, ...(indexes.voice?.takes ?? []).map((t) => t.file),
+    ...(indexes.portraits?.shots ?? []).map((s) => s.image),
+    ...["body", "head", "expressions"].flatMap((s) => (indexes[s]?.frames ?? []).map((f) => f.image)),
+  ].filter(Boolean);
+  const paths = manifest.sections.voice ? listed : listed.filter((f) => !f.startsWith("voice/"));
+  const sums = [];
+  let next = 0, part = 0, finished = false;
+  return {
+    get done() { return finished; },
+    /** Builds the next zip. */
+    async build(progress) {
+      const zip = new Zip();
+      part += 1;
+      const put = async (path, buffer) => { sums.push([path, await sha256(buffer)]); zip.add(`${id}/${path}`, buffer); };
+      if (part === 1) for (const [path, buffer] of small) await put(path, buffer);
+      while (next < paths.length && zip.size < PART_SIZE) {
+        const buffer = await read("files", key(id, paths[next]));
+        if (!buffer) throw new Error(`${paths[next]} is missing on this phone, so the scan can't be saved whole.`);
+        await put(paths[next], buffer);
+        next += 1;
+        progress(next / paths.length);
+      }
+      if (next === paths.length) {
+        sums.sort(([a], [b]) => (a < b ? -1 : 1));
+        zip.add(`${id}/files.sha256`, new TextEncoder().encode(sums.map(([p, s]) => `${s}  ${p}\n`).join("")).buffer);
+        finished = true;
+      }
+      const only = finished && part === 1;
+      return { name: only ? `${id}.zip` : `${id}_part${part}.zip`, blob: zip.blob() };
+    },
+  };
+}

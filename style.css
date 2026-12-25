@@ -1,0 +1,55 @@
+@font-face { font-family: Saira; src: url("./saira.woff2") format("woff2"); font-style: italic; font-weight: 700; font-display: swap; }
+:root { color-scheme: dark; --bg: #020308; --panel: #0a1020; --line: #2a4170; --text: #f2f6ff; --dim: #a3b1cc; --go: #ffb52e; --good: #3df0a0; --bad: #ff7a5c; --beam: #3aa8ff; --tech: Saira, -apple-system, system-ui, sans-serif; }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 17px/1.45 -apple-system, system-ui, sans-serif; }
+main { max-width: 640px; margin: 0 auto; padding: max(16px, env(safe-area-inset-top)) 16px calc(24px + env(safe-area-inset-bottom)); }
+h1, h2 { font-family: var(--tech); font-style: italic; font-weight: 700; text-transform: uppercase; line-height: 1.15; overflow-wrap: anywhere; }
+h1 { font-size: 27px; margin: 8px 0 14px; text-shadow: -1px 0 #ff3b3b99, 1px 0 #2e6bff, 0 0 18px #3aa8ff88; } h2 { font-size: 17px; margin: 26px 0 8px; color: var(--beam); }
+p { margin: 8px 0; } .dim { color: var(--dim); } .good { color: var(--good); } .bad { color: var(--bad); }
+button, .button { display: inline-block; font: inherit; font-weight: 600; min-height: 48px; padding: 11px 18px; border: 1px solid var(--line); border-radius: 4px; background: var(--panel); color: var(--text); text-align: center; }
+button.go, .button.go { font-family: var(--tech); font-style: italic; font-weight: 700; text-transform: uppercase; background: var(--go); border-color: var(--go); color: #1a1000; }
+/* Stacked outlines, like the logo. */
+.menu button.go.wide, .menu .button.go.wide { width: calc(100% - 12px); margin: 14px 0 18px 12px; box-shadow: -3px 3px 0 1px var(--bg), -4px 4px 0 2px #e07a1a, -7px 7px 0 2px var(--bg), -8px 8px 0 3px #8a3a12, 0 0 26px #ffb52e44; }
+button.stop { background: var(--bad); border-color: var(--bad); color: #1a0a00; }
+button:disabled { opacity: .4; }
+button:focus-visible, input:focus-visible, .button:focus-within { outline: 3px solid var(--go); outline-offset: 2px; }
+.wide { width: 100%; margin-top: 10px; } .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+a.button { text-decoration: none; }
+dialog { max-width: 340px; border: 1px solid var(--line); border-radius: 4px; background: var(--panel); color: var(--text); }
+dialog::backdrop { background: #000a; }
+.item { display: flex; justify-content: space-between; align-items: center; gap: 12px; width: 100%; margin-top: 10px; text-align: left; font-weight: 600; }
+.item small { display: block; font-weight: 400; color: var(--dim); }
+label.field { display: block; margin: 12px 0; } label.field span { display: block; color: var(--dim); font-size: 15px; }
+input[type=text], input[type=number] { width: 100%; font: inherit; min-height: 48px; padding: 10px 12px; border-radius: 4px; border: 1px solid var(--line); background: var(--panel); color: var(--text); }
+label.check { display: flex; gap: 12px; align-items: center; min-height: 48px; } label.check input { width: 24px; height: 24px; accent-color: var(--go); }
+.statement { background: var(--panel); border-radius: 4px; padding: 14px; }
+canvas.sign { width: 100%; height: 150px; background: #fff; border-radius: 4px; touch-action: none; display: block; }
+.stage { position: relative; background: #000; border-radius: 4px; overflow: hidden; height: 56vh; }
+.stage video { width: 100%; height: 100%; object-fit: contain; }
+.stage .cross { position: absolute; inset: 0; margin: auto; width: 56px; height: 56px; border: 2px solid #fffc; border-radius: 50%; pointer-events: none; }
+.stage .say { position: absolute; top: 10px; left: 10px; right: 10px; padding: 10px; background: #000b; border-radius: 4px; font-weight: 700; text-align: center; }
+.stage canvas { position: absolute; right: 10px; bottom: 10px; width: 130px; height: 130px; }
+.stage.flash::after { content: ""; position: absolute; inset: 0; background: #fff8; }
+.line { font-size: 26px; font-weight: 600; line-height: 1.35; margin: 18px 0; min-height: 5em; }
+.meter { height: 10px; border-radius: 5px; background: var(--panel); overflow: hidden; } .meter i { display: block; height: 100%; width: 0; background: var(--good); }
+progress { width: 100%; accent-color: var(--go); }
+input[type=file] { position: absolute; opacity: 0; width: 1px; height: 1px; }
+#toast { position: fixed; left: 16px; right: 16px; bottom: calc(16px + env(safe-area-inset-bottom)); padding: 14px; border-radius: 4px; background: var(--bad); color: #1a0a00; font-weight: 600; }
+
+.brand { text-align: center; margin: 4px 0 18px; }
+.brand img { display: block; width: min(74vw, 340px); height: auto; margin: 0 auto -6px; }
+.brand h1 { font-size: min(7.1vw, 36px); margin: 4px 0 0; white-space: nowrap; }
+.brand p { margin: 4px 0 0; font: italic 700 14px/1.4 var(--tech); letter-spacing: .16em; text-transform: uppercase; color: var(--beam); }
+.module { --c: #3aa8ff; border-left: 4px solid var(--c); }
+.module > b { font: italic 700 24px/1 var(--tech); color: var(--c); text-shadow: 0 0 14px var(--c); min-width: 42px; }
+.module > span { flex: 1; }
+.m2 { --c: #4be3ff; } .m3 { --c: #3df0a0; } .m4 { --c: #ffd23a; } .m5 { --c: #ff7a3c; }
+.quiet { background: none; color: var(--dim); font-size: 15px; font-weight: 400; margin-top: 24px; }
+.stage { border: 1px solid var(--line); }
+/* Screen lines sit on the page background only, so they never cross text, buttons or the camera. */
+body.menu { min-height: 100vh; min-height: 100dvh; background: repeating-linear-gradient(#0000 0 3px, #5a9cff12 3px 4px), radial-gradient(120vmax 60vmax at 50% -10%, #0c2a66aa, #0000 70%) no-repeat, var(--bg); }
+@media (prefers-reduced-motion: no-preference) {
+  .brand img { animation: power-on .7s steps(9) both; }
+  @keyframes power-on { 0% { opacity: 0; transform: scaleY(.02); } 35% { opacity: 1; transform: scaleY(1.04); } 50% { opacity: .55; } 100% { opacity: 1; transform: none; } }
+}
