@@ -116,7 +116,7 @@ const routes = {
 
   async "GET people/:id"([id]) {
     const { manifest, indexes } = await change(({ get }) => person(get, id), "readonly");
-    const frames = (s) => (indexes[s]?.frames ?? []).map((f) => ({ id: f.id, pass: f.pass, bin: f.bin, sharpness: f.sharpness }));
+    const frames = (s) => (indexes[s]?.frames ?? []).map((f) => ({ id: f.id, pass: f.pass, bin: f.bin, sharpness: f.sharpness, image_size: f.image_size, taken_at: f.taken_at }));
     return {
       id, name: manifest.subject.display_name, self: manifest.capture_mode === "self", creator: manifest.consent.creator_name, scopes: manifest.consent.scopes,
       done: { body: frames("body"), head: frames("head"), expressions: frames("expressions"), portraits: (indexes.portraits?.shots ?? []).map((s) => s.id) },
@@ -155,7 +155,7 @@ const routes = {
         index.frames.push({
           id: name, pass: info.pass, timestamp_s: number(info.timestamp_s) ?? 0, image: `${section}/images/${name}.jpg`, image_size: size, intrinsics, intrinsics_source,
           camera_to_pose_space: null, upright_rotation_cw_deg: lens.upright, exposure_ms: lens.exposure ? lens.exposure * 1000 : null, iso: lens.iso, tracking: "none",
-          sharpness, heading_deg: number(info.heading_deg), elevation_deg: number(info.elevation_deg), bin: info.bin ?? null, head_pose: info.head_pose ?? null, depth: null, face: null,
+          sharpness, heading_deg: number(info.heading_deg), elevation_deg: number(info.elevation_deg), taken_at: now(), bin: info.bin ?? null, head_pose: info.head_pose ?? null, depth: null, face: null,
         });
         p.manifest.sections[section] = { index: `${section}/frames.json`, count: index.frames.length };
       }
@@ -360,4 +360,10 @@ export async function faceFile(id, limit, progress) {
   const blob = zip.blob();
   if (blob.size > limit) throw new Error("This came out too big for one file. Use the button for everything in parts instead.");
   return { name: `${id}_face.zip`, blob, photos: frames.length, quality };
+}
+
+/** Size and camera settings of a photo that isn't kept. */
+export async function readPhoto(blob) {
+  const { width, height, iso } = cleanJpeg(await asJpeg(blob));
+  return { size: [width, height], iso };
 }

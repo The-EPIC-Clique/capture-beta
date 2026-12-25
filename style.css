@@ -81,6 +81,9 @@ body.menu { min-height: 100vh; min-height: 100dvh; background: repeating-linear-
 /* Scanning your own face: the guide head on top, the person in a circle below. */
 .face { text-align: center; }
 .status { font-size: 12px; }
+/* While someone scans their own face the screen is the lamp: white, so it adds even light without a color. */
+.lamp { color-scheme: light; --bg: #fff; --panel: #fff; --line: #8a97b3; --text: #0a1020; --dim: #46526b; --bad: #a8321a; --good: #0a7a48; }
+.lamp h1 { text-shadow: none; } .lamp button.go { background: #fff; border: 3px solid #0a1020; color: #0a1020; }
 .shape { position: relative; height: 26vh; min-height: 190px; }
 .guide { width: 100%; height: 100%; display: block; }
 .arrow { position: absolute; width: 34px; height: 34px; border: solid var(--go); border-width: 7px 7px 0 0; opacity: 0; filter: drop-shadow(0 0 8px var(--go)); }

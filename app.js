@@ -1,4 +1,4 @@
-import { Coverage, FACE_STEPS, Steady, VERSION, cameraDirection, encodeWav, framing, headAngles, headHint, inPosition, isBlurred, makesFace, parseHeight, takeProblem } from "./logic.js";
+import { Coverage, FACE_STEPS, GOOD_ISO, Steady, VERSION, area, cameraDirection, encodeWav, framing, headAngles, headHint, inPosition, isBlurred, lightProblem, makesFace, parseHeight, samePlace, takeProblem } from "./logic.js";
 import { guideHead } from "./guide.js";
 import { music } from "./music.js";
 import { tracker } from "./tracker.js";
@@ -475,13 +475,27 @@ const camera = {
     video.srcObject = this.stream;
     await video.play();
     this.video = video;
-    const track = this.stream.getVideoTracks()[0];
-    this.still = "ImageCapture" in window ? new ImageCapture(track) : null;
+    this.front = front;
+    this.weak = false;
+    await this.prepare();
+  },
+
+  /** A fresh photo camera on the running stream, asked for its biggest size. */
+  async prepare() {
+    const track = this.stream?.getVideoTracks()[0];
+    this.still = "ImageCapture" in window && track ? new ImageCapture(track) : null;
     this.options = undefined;
     try {
       const can = await this.still?.getPhotoCapabilities();
       if (can?.imageWidth?.max) this.options = { imageWidth: can.imageWidth.max, imageHeight: can.imageHeight.max };
     } catch { /* Fall back to the browser's own choice of size. */ }
+  },
+
+  /** Starts over, for when an iPhone comes back from the background with a camera that only gives small pictures. */
+  async reopen() {
+    const { video, front } = this;
+    this.close();
+    await this.open(video, front);
   },
 
   /** Keeps colors the same all the way around, where Safari allows it. */
@@ -497,12 +511,20 @@ const camera = {
   },
 
   async shoot() {
-    if (this.still?.takePhoto) {
-      for (const options of this.options ? [this.options, undefined] : [undefined]) {
-        try { return await this.still.takePhoto(options); } catch { this.options = undefined; }
-      }
-      this.still = null;
+    // One failed photo must not turn all later ones into small video frames, so every photo gets a new chance at full size.
+    for (let n = 0; this.still?.takePhoto && n < (this.weak ? 1 : 3); n += 1) {
+      if (n) {
+        await new Promise((ok) => setTimeout(ok, 200 * n));
+        await this.prepare();
+      } else if (!this.options) await this.prepare();
+      try {
+        // Safari can also never answer.
+        const photo = await Promise.race([this.still.takePhoto(n < 2 ? this.options : undefined), new Promise((_, no) => setTimeout(() => no(new Error("No photo")), 5000))]);
+        this.weak = false;
+        return photo;
+      } catch { /* Try again. */ }
     }
+    this.weak = true;
     const c = h("canvas", { width: this.video.videoWidth, height: this.video.videoHeight });
     c.getContext("2d").drawImage(this.video, 0, 0);
     return new Promise((ok, no) => c.toBlob((b) => (b ? ok(b) : no(new Error("The photo failed. Try again."))), "image/jpeg", 0.97));
@@ -790,22 +812,25 @@ function poses(s, section, list) {
 // ---------- scanning your own face ----------
 
 /** A 3D head shows each move, the tracker watches for it, and the photo takes itself. */
-function guided(s, section) {
+function guided(s, section, carryOn = false) {
   const faces = section === "expressions";
+  if (!faces && !carryOn && !samePlace(s.done.head, FACE_STEPS.length)) return resumeScreen(s);
   const steps = faces ? EXPRESSIONS.map(([id, say]) => ({ id, say, yaw: 0, pitch: 0 })) : FACE_STEPS;
   const got = new Set(faces ? s.done.expressions.map((f) => f.pass) : s.done.head.filter((f) => f.pass === "turn").map((f) => steps[f.bin]?.id));
   const retaken = new Set();
+  let biggest = Math.max(0, ...s.done[section].map((f) => area(f.image_size)));
   const sharp = s.done[section].map((f) => f.sharpness);
   let landmarker = null, running = false, closed = false, shooting = false, spoken = "", frame = 0;
   let live = null, last = null, lostAt = 0, base = null, rest = null, stillSince = 0, stepSince = 0, shown = { yaw: 0, pitch: 0 }, tookAt = -1e9, dark = false, checkedLight = 0, placed = false;
-  let turnedAt = -1e9, seenAt = 0, timed = false, renewing = false, renewedAt = 0, renewals = 0, straight = true, wrote = 0, restarts = 0, lastPrint = "", changedAt = 0;
+  let turnedAt = -1e9, seenAt = 0, timed = false, renewing = false, renewedAt = 0, renewals = 0, straight = true, wrote = 0, restarts = 0, lit = false, checking = false, small = 0, lastPrint = "", changedAt = 0;
 
   const video = h("video", { muted: true, playsInline: true, autoplay: true });
   const model = h("canvas", { class: "guide", "aria-hidden": "true" }), ring = h("canvas", { class: "ring", width: 520, height: 520, "aria-hidden": "true" });
   const arrow = h("div", { class: "arrow", "aria-hidden": "true" }), say = h("div", { class: "order", role: "status" }, "Getting ready");
   const stage = h("div", { class: "face" }, h("div", { class: "shape" }, model, arrow), say, h("div", { class: "mirrorbox" }, h("div", { class: "lens" }, video), ring));
   const info = h("p", { class: "dim" }), warn = h("p", { class: "bad" });
-  const main = h("button", { class: "go wide", disabled: true, onclick: attempt(async () => (running ? stop() : begin())) }, "Start");
+  const main = h("button", { class: "go wide", disabled: true, onclick: attempt(async () => (running ? stop() : lit ? begin() : checkLight())) }, "Start");
+  const anyway = h("button", { class: "wide", hidden: true, onclick: () => { lit = true; begin(); } }, "Start anyway");
   const skip = h("button", { class: "wide", hidden: true, onclick: () => { const c = current(); if (c) { steps.push(...steps.splice(steps.indexOf(c), 1)); next(); } } }, "Skip this one for now");
   const timer = h("button", { class: "wide", hidden: true, onclick: () => { timed = true; stepSince = performance.now(); } }, "Take this one on a timer");
   const status = h("p", { class: "dim status" });
@@ -816,7 +841,33 @@ function guided(s, section) {
   const current = () => steps.find((x) => !got.has(x.id));
   const refresh = () => { info.textContent = `${got.size} of ${steps.length} done`; };
 
+  /** Takes a test photo. The camera's own numbers say how much light there is, which the picture itself hides. */
+  async function checkLight() {
+    if (checking) return;
+    checking = main.disabled = anyway.hidden = true;
+    cue.open();
+    say.textContent = "Checking the light. Look at the phone";
+    warn.textContent = "";
+    try {
+      let test = await store.readPhoto(await camera.shoot());
+      if (area(test.size) < biggest * 0.6 || area(test.size) < 6e6) {
+        await camera.reopen();
+        test = await store.readPhoto(await camera.shoot());
+      }
+      if (closed) return;
+      const problem = lightProblem(test);
+      if (!problem) { lit = true; return begin(); }
+      say.textContent = problem;
+      warn.textContent = `Face a window in daylight, or turn on every lamp in front of you. In dim light the phone smears the skin away. Light reading: ISO ${Math.round(test.iso)}, it should be ${GOOD_ISO} or less.`;
+      main.textContent = "Check again";
+      anyway.hidden = false;
+      cue.say(problem);
+    } finally { checking = main.disabled = false; }
+  }
+
   function begin() {
+    anyway.hidden = true;
+    warn.textContent = "";
     cue.open();
     keepAwake(true);
     running = true;
@@ -870,6 +921,23 @@ function guided(s, section) {
           head_pose: pose && { yaw_deg: pose.yaw, pitch_deg: pose.pitch, roll_deg: pose.roll, matrix: pose.matrix, exact: !!live && !step.profile },
         },
         async done(r) {
+          if (area(r.size) < biggest * 0.6 && small < 3) { // The camera fell back to small pictures in the middle of the scan.
+            small += 1;
+            await api("DELETE", `people/${s.id}/photo/${section}/${r.id}`);
+            got.delete(step.id);
+            refresh();
+            if (closed) return;
+            if (small < 3) {
+              if (checking) return;
+              checking = true;
+              try { await camera.reopen(); } finally { checking = false; }
+            } else {
+              stop();
+              warn.textContent = "The camera now only gives small, soft photos. Close this app completely, open it again and continue here. Your photos are kept.";
+            }
+            return;
+          }
+          biggest = Math.max(biggest, area(r.size));
           warn.textContent = r.size[0] * r.size[1] < 6e6 ? `This browser only gives ${megapixels(r.size)} megapixel photos, so fine skin detail will be limited. Keep going.` : "";
           // One retake at most. A side view or dim light can look blurred every time, and must not hold up the scan.
           if (!faces && !retaken.has(step.id) && isBlurred(r.sharpness, sharp)) {
@@ -945,8 +1013,8 @@ function guided(s, section) {
     frame = requestAnimationFrame(loop);
     const now = performance.now(), step = current();
     let order = null;
-    if (running && video.paused) video.play().catch(() => {});
-    if (running && !shooting && video.readyState >= 2) {
+    if (running && !checking && video.paused) video.play().catch(() => {});
+    if (running && !shooting && !checking && video.readyState >= 2) {
       let face = null;
       if (landmarker && !renewing) {
         try { face = tracker.look(landmarker, video, now); } catch { landmarker = null; stepSince = now; }
@@ -1005,10 +1073,10 @@ function guided(s, section) {
 
   show(
     h("h1", {}, faces ? "Expressions" : "Face scan"),
-    stage, info, warn, main, timer, skip,
+    stage, info, warn, main, anyway, timer, skip,
     h("p", { class: "dim" }, faces
       ? "Copy the 3D head and hold it. The photo takes itself and you hear a chime."
-      : "Stand the phone up at eye level, or hold it still, a bit more than a foot (35 cm) away. Move only your head and copy the 3D head. Each photo takes itself: you hear a chime and the circle flashes green. No glasses or hats, hair off your face, mouth closed."),
+      : "Turn the screen brightness all the way up: the white screen lights your face evenly. Stand the phone up at eye level, or hold it still, a bit more than a foot (35 cm) away. Move only your head and copy the 3D head. Each photo takes itself: you hear a chime and the circle flashes green. No glasses or hats, hair off your face, mouth closed."),
     got.size ? h("button", {
       class: "wide", onclick: attempt(async () => {
         if (!await ask("Delete these photos and start over?", "Delete them")) return;
@@ -1020,6 +1088,7 @@ function guided(s, section) {
     h("button", { class: "wide", onclick: attempt(async () => { await outbox.empty(); await person(s.id); }) }, "Back"),
     status,
   );
+  document.body.className = "lamp";
   leave = () => { closed = true; running = false; cancelAnimationFrame(frame); guide.close(); camera.close(); cue.close(); keepAwake(false); };
   refresh();
   loop();
@@ -1029,6 +1098,22 @@ function guided(s, section) {
     if (current()) say.textContent = "Fit your face in the oval, then tap Start";
     else finish();
   }).catch((e) => { say.textContent = e.name === "NotAllowedError" ? "Camera access was refused. Reload the page and tap Allow." : e.message; });
+}
+
+/** Half a scan from another time rarely fits the other half. */
+function resumeScreen(s) {
+  const count = new Set(s.done.head.map((f) => f.bin)).size;
+  menu(h("h1", {}, "Start over?"),
+    h("p", {}, `You have ${count} of ${FACE_STEPS.length} photos from earlier. They only fit with new ones if everything is the same: the same place, the same light, the same hair and clothes.`),
+    h("p", {}, "If anything changed, start over. It takes about a minute, and a mixed scan gives a worse face."),
+    h("button", { class: "go wide", onclick: attempt(async () => {
+      if (!await ask(`Delete the ${count} earlier photos and start over?`, "Start over")) return;
+      await outbox.empty();
+      await api("DELETE", `people/${s.id}/photo/head/all`);
+      guided(await api("GET", `people/${s.id}`), "head");
+    }) }, "Start over"),
+    h("button", { class: "wide", onclick: () => guided(s, "head", true) }, "Everything is the same, carry on"),
+    h("button", { class: "wide", onclick: () => person(s.id) }, "Back"));
 }
 
 function drawRing(canvas, part, green, placed) {

@@ -1,7 +1,7 @@
 // Pure functions, tested with node. Nothing here touches the page.
 
 /** The phone version's number. web/server.py has the same one. */
-export const VERSION = "0.5.4";
+export const VERSION = "0.6.0";
 
 const RAD = Math.PI / 180;
 
@@ -172,4 +172,21 @@ export function makesFace(id, now, rest) {
     pucker: () => more("mouthPucker") > 0.4,
   };
   return tests[id] ? tests[id]() : null;
+}
+
+export const area = (size) => (size ? size[0] * size[1] : 0);
+
+/** Above this the iPhone's noise removal starts to smear skin. */
+export const GOOD_ISO = 200;
+
+/** What to say about the light in a test photo, from the camera's own setting. Null: good, or the camera didn't say. */
+export function lightProblem({ iso }) {
+  if (!iso || iso <= GOOD_ISO) return null;
+  return iso > GOOD_ISO * 2 ? "Much too dark for a sharp face" : "A bit too dark for a sharp face";
+}
+
+/** Whether an unfinished face scan can simply go on: nothing taken yet, all of it taken, or the last photo was minutes ago. */
+export function samePlace(frames, all, now = Date.now()) {
+  if (!frames.length || new Set(frames.map((f) => f.bin)).size >= all) return true;
+  return now - Math.max(...frames.map((f) => Date.parse(f.taken_at) || 0)) < 10 * 60_000;
 }
