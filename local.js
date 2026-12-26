@@ -309,7 +309,7 @@ export async function faceFile(id, limit, progress) {
   const signature = manifest.consent.signature_file, signed = signature ? await load(signature) : null;
   const room = limit - (signed?.byteLength ?? 0) - 60_000 - 2_000 * frames.length; // The lists and the consent.
   const self = manifest.capture_mode === "self", steps = self ? FACE_STEPS : AROUND_STEPS;
-  const main = frames.map((f) => { const x = steps[f.bin]; return !!x && (x.pass === "close" || (x.pitch === 0 && Math.abs(x.yaw) <= 45 && !["end", "hairline"].includes(x.pass))); });
+  const main = frames.map((f) => { const x = steps[f.bin]; return !!x && (x.pass === "close" || x.id === "above_0" || (x.pitch === 0 && Math.abs(x.yaw) <= 45 && !["end", "hairline"].includes(x.pass))); });
   const of = (i, q) => (main[i] ? q : Math.min(0.85, q + 0.05)), size = (i) => (main[i] || !main.includes(true) ? 1 : 0.5);
   let photos = [], total = 0, quality = null;
   for (const f of frames) total += (await load(f.image)).byteLength;
