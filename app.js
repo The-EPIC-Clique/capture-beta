@@ -387,12 +387,15 @@ function saveButtons(s) {
   const some = s.done.head.length > 0, good = headVerdict(s.done.head, s.self).good, claude = some && good && !invite;
   const others = () => menu(h("h1", {}, "Other ways to save"),
     h("p", {}, "These have everything: all photos, expressions and voice at full quality. A big scan comes out as several files."),
-    some && !good ? h("p", { class: "bad" }, "The head scan in it did not pass the check, so don't build a head from it.") : null,
+    some && !good ? h("p", { class: "bad" }, "The head scan in it did not pass every check. The file says which.") : null,
     claude || (some && !good) ? whole() : null, parts(), h("button", { class: "wide", onclick: () => person(s.id) }, "Back"));
-  // A scan that would give a bad head is not offered. The way out is to do it again.
-  if (some && !good) return [h("p", { class: "bad" }, "The head scan isn't good enough to send yet. Open it above to fix it or do it again."), h("button", { class: "wide", onclick: others }, "Other ways to save")];
+  // A scan that didn't pass can go too. The file says what is wrong with it.
+  if (some && !good) return [h("p", { class: "bad" }, "The head scan didn't pass every check. You can still send it as it is."), invite ? whole(true) : anyway(s), h("button", { class: "wide", onclick: others }, "Other ways to save")];
   return [claude ? face(true) : whole(true), !claude && some ? face() : null, h("button", { class: "wide", onclick: others }, "Other ways to save")];
 }
+
+/** The same small file for a scan that didn't pass. Its verdict goes along in it. */
+const anyway = (s) => h("button", { class: "go wide", onclick: busy(() => faceScreen(s)) }, "Send it anyway (one small file)");
 
 /** One small file with only the face photos, to attach in a chat. */
 async function faceScreen(s) {
@@ -1181,15 +1184,14 @@ async function startOver(s) {
   return s.self ? guided(fresh, "head") : around(fresh);
 }
 
-/** How a finished scan turned out. Only a good one can be sent. */
+/** How a finished scan turned out. */
 function verdictScreen(s, { good, over, problems }) {
-  const again = h("button", { class: good ? "wide" : "go wide", onclick: attempt(async () => { if (!good || await ask("Delete this good scan and start over?", "Delete it")) await startOver(s); }) }, "Scan again from the start");
-  const fix = !good && !over && sameSitting(s.done.head) ? h("button", { class: "go wide", onclick: () => (s.self ? guided(s, "head") : around(s)) }, "Take the missing photos") : null;
-  if (fix) again.className = "wide";
+  const again = h("button", { class: "wide", onclick: attempt(async () => { if (await ask(`Delete these ${s.done.head.length} photos and start over?`, "Delete them")) await startOver(s); }) }, "Scan again from the start");
+  const fix = !good && !over && sameSitting(s.done.head) ? h("button", { class: "wide", onclick: () => (s.self ? guided(s, "head") : around(s)) }, "Take the missing photos") : null;
   menu(h("h1", {}, good ? "Good scan" : "Not good enough yet"),
     good ? h("p", {}, `All ${s.done.head.length} photos passed: enough light, sharp, big enough, and the light stayed the same.`)
-      : [h("p", {}, "This scan would give a bad head, so it can't be sent:"), h("ul", {}, problems.map((x) => h("li", {}, x)))],
-    good ? (invite ? null : h("button", { class: "go wide", onclick: busy(() => faceScreen(s)) }, "Face file for Claude (one small file)")) : null,
+      : [h("p", {}, "The photos are saved. This is what's wrong with them:"), h("ul", {}, problems.map((x) => h("li", {}, x)))],
+    good ? (invite ? null : h("button", { class: "go wide", onclick: busy(() => faceScreen(s)) }, "Face file for Claude (one small file)")) : invite ? null : anyway(s),
     good ? h("button", { class: invite ? "go wide" : "wide", onclick: () => (s.self ? guided(s, "expressions") : poses(s, "expressions", EXPRESSIONS)) }, "Next: expressions") : null,
     fix, again, h("button", { class: "wide", onclick: () => person(s.id) }, "Back to the list"));
 }
@@ -1198,7 +1200,8 @@ function verdictScreen(s, { good, over, problems }) {
 function restartScreen(s) {
   menu(h("h1", {}, "Start over"),
     h("p", {}, "A head scan has to be done in one go. After a break the light, the hair or the way they sit is different, and the photos no longer fit together."),
-    h("button", { class: "go wide", onclick: attempt(() => startOver(s)) }, `Delete ${s.done.head.length === 1 ? "the old photo" : `the ${s.done.head.length} old photos`} and start over`),
+    invite ? null : anyway(s),
+    h("button", { class: "wide", onclick: attempt(async () => { if (await ask("Delete the photos and start over?", "Delete them")) await startOver(s); }) }, `Delete ${s.done.head.length === 1 ? "the old photo" : `the ${s.done.head.length} old photos`} and start over`),
     h("button", { class: "wide", onclick: () => person(s.id) }, "Back"));
 }
 
