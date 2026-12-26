@@ -1,4 +1,4 @@
-// Plays the menu music. brand/make_music.py composes it from scratch, so there is nothing to license.
+// Plays the menu music. It is a song made with ElevenLabs, see brand/make_menu_music.py.
 // It never overlaps a recording: stop() closes the audio engine, and the microphone waits for it.
 
 /** The page's rules block every download made by code, so the MP3 travels inside a script file. */
@@ -30,7 +30,7 @@ export const music = {
       gain.gain.setTargetAtTime(0.5, mine.currentTime, 0.5);
       const source = new AudioBufferSourceNode(mine, { ...tune, loop: true });
       source.connect(gain).connect(mine.destination);
-      source.start(0, tune.loopStart);
+      source.start(); // From the quiet beginning. Only the main part repeats.
     } catch {
       made = undefined;
       if (context === mine) this.stop(); // The app works the same without music.
