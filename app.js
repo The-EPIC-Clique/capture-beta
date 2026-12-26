@@ -1,4 +1,4 @@
-import { AROUND_STEPS, Coverage, FACE_STEPS, LENSES, MAX_ISO, SITTING_MS, Steady, VERSION, aimProblem, area, atStep, cameraDirection, encodeWav, faceShare, framing, headAngles, headHint, headVerdict, inPassing, inPosition, isBlurred, lastTaken, lightProblem, makesFace, parseHeight, photoProblem, sameSitting, softnessOf, takeProblem, tolerated, walkHint, wrap } from "./logic.js";
+import { AROUND_STEPS, Coverage, FACE_STEPS, LENSES, SITTING_MS, Steady, VERSION, aimProblem, area, atStep, cameraDirection, encodeWav, faceShare, framing, headAngles, headHint, headVerdict, inPassing, inPosition, isBlurred, lastTaken, lightProblem, lightReading, makesFace, parseHeight, photoProblem, sameSitting, softnessOf, takeProblem, tolerated, walkHint, wrap } from "./logic.js";
 import { guideHead } from "./guide.js";
 import { music } from "./music.js";
 import { tracker } from "./tracker.js";
@@ -840,7 +840,7 @@ const looking = document.createElement("canvas");
 
 /** Measures a finished photo: the face's size, how sharp it is, the eyes and mouth, and the light on the skin. */
 async function inspect(landmarker, blob, near) {
-  const camera = await store.readPhoto(blob), picture = await createImageBitmap(blob);
+  const settings = await store.readPhoto(blob), lens = camera.front ? "front" : camera.lens, picture = await createImageBitmap(blob);
   try {
     let face = null;
     if (landmarker) face = tracker.look(landmarker, picture, performance.now(), true);
@@ -854,14 +854,14 @@ async function inspect(landmarker, blob, near) {
     g.drawImage(picture, x, y, cut, cut, 0, 0, size, size);
     const soft = softnessOf(g.getImageData(0, 0, size, size).data, size), shape = face?.shapes ?? {};
     return {
-      ...camera, found: !!face, pose, face_px: Math.round(pixels), skin: face?.skin ?? null, soft: Math.round(soft * 1000) / 1000,
+      ...settings, lens, found: !!face, pose, face_px: Math.round(pixels), skin: face?.skin ?? null, soft: Math.round(soft * 1000) / 1000,
       blink: Math.min(shape.eyeBlinkLeft ?? 0, shape.eyeBlinkRight ?? 0), mouth: Math.max(shape.jawOpen ?? 0, ((shape.mouthSmileLeft ?? 0) + (shape.mouthSmileRight ?? 0)) / 2 - 0.25),
     };
   } finally { picture.close(); }
 }
 
 /** What is kept of the measurements, beside the photo. */
-const kept = (c) => ({ found: c.found, face_px: c.face_px, skin_mm_per_px: c.face_px ? Math.round(17800 / c.face_px) / 100 : null, soft: c.soft, skin: c.skin, blink: c.blink });
+const kept = (c) => ({ lens: c.lens, found: c.found, face_px: c.face_px, skin_mm_per_px: c.face_px ? Math.round(17800 / c.face_px) / 100 : null, soft: c.soft, skin: c.skin, blink: c.blink });
 
 /** The person sits still and a helper moves the back camera around them. Every photo takes itself and is looked at before it counts. */
 function around(s) {
@@ -946,21 +946,22 @@ function around(s) {
     try {
       let test;
       // Back to the better lens, in case there is more light now.
-      if (fellBack && !got.size) { await camera.open(video, false, "telephoto"); await new Promise((ok) => setTimeout(ok, 700)); }
+      if (fellBack && !got.size) { await camera.open(video, false, "telephoto"); await new Promise((ok) => setTimeout(ok, 1200)); }
       for (;;) {
-        test = await store.readPhoto(await camera.shoot());
-        if (area(test.size) < 6e6) { await camera.reopen(); test = await store.readPhoto(await camera.shoot()); }
+        const measure = async () => ({ ...await store.readPhoto(await camera.shoot()), lens: camera.lens });
+        test = await measure();
+        if (area(test.size) < 6e6) { await camera.reopen(); test = await measure(); }
         if (closed) return false;
         if (camera.lens !== "telephoto" || (area(test.size) >= 6e6 && !lightProblem(test)) || got.size) break;
         await camera.open(video, false, "wide");
         fellBack = true;
-        await new Promise((ok) => setTimeout(ok, 700)); // Let it settle on an exposure.
+        await new Promise((ok) => setTimeout(ok, 1200)); // Let it settle on an exposure.
       }
       const small = area(test.size) < 6e6, dark = lightProblem(test) ?? (test.iso ? null : tooDark(video) ? "Too dark for a sharp face" : null);
       if (small || dark) {
         say.textContent = small ? "The camera only gives small photos" : dark;
         warn.textContent = small ? `${megapixels(test.size)} megapixels instead of about 12. Close every other app that uses the camera, turn off Low Power Mode, swipe this app away and open it again.`
-          : `The scan can't start like this, because the phone would smear the skin. Sit them facing a big window in daylight, or move closer to it, then tap Check again.${test.iso ? ` Light reading: ISO ${Math.round(test.iso)}, it has to be ${MAX_ISO} or less.` : ""}`;
+          : `The scan can't start like this, because the phone would smear the skin. Put two or three lamps within 3 feet of their face, or sit them facing a big window in daylight. Then tap Check again.${lightReading(test)}`;
         cue.say(say.textContent);
         main.textContent = "Check again";
         return false;
@@ -1300,7 +1301,7 @@ function guided(s, section) {
       const soft = area(test.size) < 6e6, problem = soft ? "The camera only gives small photos" : lightProblem(test) ?? (!test.iso && tooDark(video) ? "Too dark for a sharp face" : null);
       if (!problem) { lit = true; return begin(); }
       say.textContent = problem;
-      warn.textContent = soft ? `${megapixels(test.size)} megapixels instead of about 12. Close every other app that uses the camera, turn off Low Power Mode, swipe this app away and open it again.` : `Face a window in daylight, or turn on every lamp in front of you. In dim light the phone smears the skin away. Light reading: ISO ${Math.round(test.iso ?? 0)}, it has to be ${MAX_ISO} or less.`;
+      warn.textContent = soft ? `${megapixels(test.size)} megapixels instead of about 12. Close every other app that uses the camera, turn off Low Power Mode, swipe this app away and open it again.` : `Face a window in daylight, or turn on every lamp in front of you. In dim light the phone smears the skin away.${lightReading({ ...test, lens: "front" })}`;
       main.textContent = "Check again";
       cue.say(problem);
     } finally { checking = main.disabled = false; }

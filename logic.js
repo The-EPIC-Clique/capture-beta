@@ -1,7 +1,7 @@
 // Pure functions, tested with node. Nothing here touches the page.
 
 /** The phone version's number. web/server.py has the same one. */
-export const VERSION = "0.7.0";
+export const VERSION = "0.7.1";
 
 const RAD = Math.PI / 180;
 
@@ -176,15 +176,25 @@ export function makesFace(id, now, rest) {
 
 export const area = (size) => (size ? size[0] * size[1] : 0);
 
-/** Above this the iPhone's noise removal smears skin. The first real scan was at 400 to 1000, and its skin was mush. */
-export const MAX_ISO = 320;
-/** Longer than this and hands or heads move during the photo. */
-export const MAX_MS = 20;
+/**
+ * The highest ISO and the longest exposure (ms) that still leave real skin, for each camera. The first real scan was made with the
+ * front camera at ISO 400 to 1000, and its skin was mush. The 3x lens has a sensor about as small. The main camera's pixels
+ * catch around six times as much light at the same ISO, so it is still clean where those two are not, and it shakes less.
+ */
+export const LIGHT = { front: { iso: 320, ms: 20 }, telephoto: { iso: 320, ms: 20 }, wide: { iso: 800, ms: 34 } };
 
 /** Why there isn't enough light, from the camera's own settings. Null: there is, or the camera didn't say. */
-export function lightProblem({ iso, ms }) {
-  if (iso > MAX_ISO * 2) return "Much too dark for a sharp face";
-  return iso > MAX_ISO || ms > MAX_MS ? "Too dark for a sharp face" : null;
+export function lightProblem({ iso, ms, lens }) {
+  const most = LIGHT[lens] ?? LIGHT.front;
+  if (iso > most.iso * 2) return "Much too dark for a sharp face";
+  return iso > most.iso || ms > most.ms ? "Too dark for a sharp face" : null;
+}
+
+/** The camera's reading beside what it has to be, for the person to see it move. */
+export function lightReading({ iso, ms, lens }) {
+  const most = LIGHT[lens] ?? LIGHT.front;
+  if (iso > most.iso) return ` Light reading: ISO ${Math.round(iso)}, it has to be ${most.iso} or less${ms ? ` (${lens === "telephoto" ? "3x" : lens === "wide" ? "main" : "front"} camera, 1/${Math.round(1000 / ms)} second)` : ""}.`;
+  return ms > most.ms ? ` Light reading: 1/${Math.round(1000 / ms)} second, it has to be 1/${Math.round(1000 / most.ms)} or faster.` : "";
 }
 
 /** A head scan is one sitting. After a longer break the light, the hair or the room is different and the photos don't fit together. */
@@ -329,7 +339,7 @@ export function headVerdict(frames, self) {
   if (!frames.length) return { good: false, over: false, problems: ["No photos yet"] };
   const problems = [], steps = self ? FACE_STEPS : AROUND_STEPS, has = new Set(frames.map((f) => f.bin));
   const count = (test) => frames.filter(test).length;
-  const small = count((f) => area(f.image_size) < 6e6), dark = count((f) => lightProblem({ iso: f.iso, ms: f.exposure_ms }));
+  const small = count((f) => area(f.image_size) < 6e6), dark = count((f) => lightProblem({ iso: f.iso, ms: f.exposure_ms, lens: f.check?.lens }));
   const times = frames.map((f) => Date.parse(f.taken_at) || 0).sort((a, b) => a - b), gap = Math.max(0, ...times.slice(1).map((t, i) => t - times[i]));
   if (frames.some((f) => !f.check)) problems.push("It comes from an older version of this app, which did not check photos");
   else if (frames.some((f) => !f.check.found && steps[f.bin]?.pitch === 0 && Math.abs(steps[f.bin].yaw) <= 30)) problems.push("Not every photo from the front shows the face");
