@@ -1,7 +1,7 @@
 // Pure functions, tested with node. Nothing here touches the page.
 
 /** The phone version's number. web/server.py has the same one. */
-export const VERSION = "0.6.1";
+export const VERSION = "0.7.0";
 
 const RAD = Math.PI / 180;
 
@@ -176,17 +176,173 @@ export function makesFace(id, now, rest) {
 
 export const area = (size) => (size ? size[0] * size[1] : 0);
 
-/** Above this the iPhone's noise removal starts to smear skin. */
-export const GOOD_ISO = 200;
+/** Above this the iPhone's noise removal smears skin. The first real scan was at 400 to 1000, and its skin was mush. */
+export const MAX_ISO = 320;
+/** Longer than this and hands or heads move during the photo. */
+export const MAX_MS = 20;
 
-/** What to say about the light in a test photo, from the camera's own setting. Null: good, or the camera didn't say. */
-export function lightProblem({ iso }) {
-  if (!iso || iso <= GOOD_ISO) return null;
-  return iso > GOOD_ISO * 2 ? "Much too dark for a sharp face" : "A bit too dark for a sharp face";
+/** Why there isn't enough light, from the camera's own settings. Null: there is, or the camera didn't say. */
+export function lightProblem({ iso, ms }) {
+  if (iso > MAX_ISO * 2) return "Much too dark for a sharp face";
+  return iso > MAX_ISO || ms > MAX_MS ? "Too dark for a sharp face" : null;
 }
 
-/** Whether an unfinished face scan can simply go on: nothing taken yet, all of it taken, or the last photo was minutes ago. */
-export function samePlace(frames, all, now = Date.now()) {
-  if (!frames.length || new Set(frames.map((f) => f.bin)).size >= all) return true;
-  return now - Math.max(...frames.map((f) => Date.parse(f.taken_at) || 0)) < 10 * 60_000;
+/** A head scan is one sitting. After a longer break the light, the hair or the room is different and the photos don't fit together. */
+export const SITTING_MS = 4 * 60_000;
+export const lastTaken = (frames) => Math.max(0, ...frames.map((f) => Date.parse(f.taken_at) || 0));
+export const sameSitting = (frames, now = Date.now()) => !frames.length || now - lastTaken(frames) < SITTING_MS;
+
+// ---------- scanning someone who sits still ----------
+
+/** An angle between -180 and 180. */
+export const wrap = (deg) => ((deg % 360) + 540) % 360 - 180;
+
+const lap = (pass, pitch, yaws) => yaws.map((yaw) => ({ id: `${pass}_${yaw}`, pass, yaw, pitch }));
+
+/**
+ * The helper scan, in walking order. Angles are where the camera sees the head from, with the same signs as when the head turns:
+ * yaw is positive from the person's right side, pitch is positive from below. Once around, then above, below, and the close ones.
+ */
+export const AROUND_STEPS = [
+  ...lap("level", 0, [0, 15, 30, 45, 60, 75, 90]), ...lap("back", 0, [120, 150, 180, -150, -120]), ...lap("level", 0, [-90, -75, -60, -45, -30, -15]),
+  ...lap("above", -25, [0, 25, 50, 75, -25, -50, -75]), ...lap("below", 20, [-75, -50, -25, 0, 25, 50, 75]),
+  ...lap("close", 0, [40, 0, -40]),
+  { id: "crown", pass: "crown", yaw: null, pitch: null }, { id: "hairline", pass: "hairline", yaw: 0, pitch: 0 }, { id: "end", pass: "end", yaw: 0, pitch: 0 },
+];
+/** These can be taken whenever the camera passes by. The others need something else to happen first. */
+export const inPassing = (step) => ["level", "back", "above", "below"].includes(step.pass);
+
+/** How much of the picture's long side the face should fill, and the fewest pixels it may be tall. */
+export const LENSES = {
+  telephoto: { size: [0.35, 0.52], close: [0.51, 0.66], pixels: 1250, away: "about an arm's length and a half (90 cm)" },
+  wide: { size: [0.28, 0.42], close: [0.39, 0.54], pixels: 1000, away: "about a foot (35 cm)" },
+};
+
+/** From the tracker's distance: how much of the picture's long side the face fills, whichever way it points. */
+export const faceShare = (distance, width, height) => 15.8 / distance * Math.min(width, height) / Math.max(width, height);
+
+export const atStep = (step, view) => (step.pass === "crown" ? view.elevation != null && view.elevation > 60
+  : Math.abs(wrap(step.yaw - view.yaw)) <= (step.pass === "back" ? 10 : step.pass === "close" || Math.abs(step.yaw) > 60 ? 9 : 6) && Math.abs(step.pitch - view.pitch) <= 9);
+
+/** Where the helper should go. They face the person, so the person's right is their left. */
+export function walkHint(step, view) {
+  if (step.pass === "crown") return { text: "Hold the phone above their head, pointing straight down", arrow: "up" };
+  const side = wrap(step.yaw - view.yaw), up = step.pitch - view.pitch;
+  if (Math.abs(side) > (step.pass === "back" ? 10 : 6)) {
+    const where = side > 0 ? "left" : "right";
+    return { text: `${Math.abs(side) < 25 ? "Small step" : "Walk"} to your ${where.toUpperCase()}`, arrow: where };
+  }
+  if (Math.abs(up) > 9) return up > 0 ? { text: "Lower the phone and tilt it up at their face", arrow: "down" } : { text: "Raise the phone and tilt it down at their face", arrow: "up" };
+  return { text: "Hold still", arrow: null };
+}
+
+/** What to fix in how the face sits in the picture. The face's place is in parts of the middle square. */
+export function aimProblem(face, share, [least, most]) {
+  if (share < least) return "Step closer";
+  if (share > most) return "Step back";
+  if (face.x < 0.22 || face.x > 0.78 || face.y < 0.26 || face.y > 0.76) return "Put their face in the oval";
+  return null;
+}
+
+/** How soft a picture is, from 0 (crisp) to 1: how little changes when it is blurred again. The scale of the face must always be the same. */
+export function softnessOf(rgba, size) {
+  const g = new Float32Array(size * size), reach = 4;
+  for (let i = 0; i < g.length; i += 1) g[i] = 0.299 * rgba[i * 4] + 0.587 * rgba[i * 4 + 1] + 0.114 * rgba[i * 4 + 2];
+  const along = (step, across) => {
+    let all = 0, kept = 0;
+    for (let line = 8; line < size - 8; line += 1) {
+      let sum = 0, before = null;
+      const at = (i) => g[line * across + i * step];
+      for (let i = 0; i < 2 * reach + 1; i += 1) sum += at(i);
+      for (let i = reach; i < size - reach - 1; i += 1) {
+        const blurred = sum / (2 * reach + 1);
+        if (before !== null && i >= 8 && i < size - 8) {
+          const change = Math.abs(at(i) - at(i - 1));
+          all += change;
+          kept += Math.min(change, Math.abs(blurred - before));
+        }
+        before = blurred;
+        sum += at(i + reach + 1) - at(i - reach);
+      }
+    }
+    return all ? kept / all : 1;
+  };
+  return Math.max(along(1, size), along(size, 1));
+}
+
+const median = (list) => [...list].sort((a, b) => a - b)[Math.floor(list.length / 2)];
+const linear = (v) => (v / 255) ** 2.2;
+
+/** Skin color without its brightness, and how much light fell on it once the camera's settings are taken out. */
+export function skinLight({ skin, iso, ms }) {
+  if (!skin) return null;
+  const [r, g, b] = skin.map(linear), light = 0.2126 * r + 0.7152 * g + 0.0722 * b, sum = r + g + b || 1;
+  return { red: r / sum, blue: b / sum, light: iso && ms ? light / (iso * ms) : null };
+}
+
+/** Whether the light on the skin is different from an earlier photo from the same side. */
+export function lightChanged(one, two, { color = 0.08, times = 1.7 } = {}) {
+  const [a, b] = [skinLight(one), skinLight(two)];
+  if (!a || !b) return false;
+  if (Math.abs(a.red - b.red) > color || Math.abs(a.blue - b.blue) > color) return true;
+  return !!(a.light && b.light) && Math.max(a.light / b.light, b.light / a.light) > times;
+}
+
+const inPicture = (step) => step.pass !== "back" && step.pass !== "crown";
+
+/** After a few tries, what a face can't help: some eyes always look half closed, and a side view has little to judge sharpness by. Never light or size. */
+export function tolerated(step, { kind }, check, tries) {
+  if (tries < 2) return false;
+  if (kind === "blurry") return Math.abs(step.yaw ?? 180) > 45 && check.soft <= 0.6;
+  return ["eyes", "mouth"].includes(kind) || (kind === "face" && Math.abs(step.pitch) > 0);
+}
+
+/**
+ * Looks at a finished photo before it is kept. `check` is what was measured in it, `want` what this scan asks for.
+ * Returns null when it is good, otherwise what is wrong and what to do.
+ */
+export function photoProblem(step, check, want, kept) {
+  const side = Math.abs(step.yaw ?? 180), facing = side <= 45 && step.pass !== "crown";
+  if (area(check.size) < 6e6) return { kind: "small", text: "The camera gave a small photo" };
+  const dark = lightProblem(check);
+  if (dark) return { kind: "dark", text: `${dark}. More light on the face` };
+  if (facing && !check.found) return { kind: "face", text: "The face wasn't in the photo" };
+  if (check.found && inPicture(step) && check.face_px < want.pixels) return { kind: "far", text: "The face was too small. Go closer" };
+  if (check.found && facing) {
+    if (step.pass !== "hairline" && side <= 30) {
+      if (check.blink > 0.5) return { kind: "eyes", text: "The eyes were closed" };
+      if (check.mouth > 0.25) return { kind: "mouth", text: "Mouth closed, relaxed face" };
+    }
+    const first = kept.find((k) => k.skin && k.yaw === 0 && k.pitch === 0);
+    // Light falls a little differently from every side, so only photos from nearly the same side are compared.
+    const beside = kept.filter((k) => k.skin && k.pitch === step.pitch && Math.abs(k.yaw - step.yaw) <= 20 && k.pass !== "hairline").at(-1);
+    if ((side <= 15 && step.pitch === 0 && first && lightChanged(first, check)) || (beside && lightChanged(beside, check, { times: 2.2 }))) return { kind: "light", text: "The light on the face changed" };
+  }
+  const others = kept.filter((k) => k.soft != null && k.pass !== "back" && k.pass !== "crown").map((k) => k.soft);
+  // The back of a head has no eyes or lips to judge by.
+  if (step.pass !== "back" && step.pass !== "crown" && check.soft != null && (check.soft > 0.6 || (others.length >= 4 && check.soft > median(others) + 0.12))) return { kind: "blurry", text: "That one was blurry" };
+  return null;
+}
+
+/** Whether a head scan is good enough to build a face from. Works from what is stored, so older scans are judged too. */
+export function headVerdict(frames, self) {
+  if (!frames.length) return { good: false, over: false, problems: ["No photos yet"] };
+  const problems = [], steps = self ? FACE_STEPS : AROUND_STEPS, has = new Set(frames.map((f) => f.bin));
+  const count = (test) => frames.filter(test).length;
+  const small = count((f) => area(f.image_size) < 6e6), dark = count((f) => lightProblem({ iso: f.iso, ms: f.exposure_ms }));
+  const times = frames.map((f) => Date.parse(f.taken_at) || 0).sort((a, b) => a - b), gap = Math.max(0, ...times.slice(1).map((t, i) => t - times[i]));
+  if (frames.some((f) => !f.check)) problems.push("It comes from an older version of this app, which did not check photos");
+  else if (frames.some((f) => !f.check.found && steps[f.bin]?.pitch === 0 && Math.abs(steps[f.bin].yaw) <= 30)) problems.push("Not every photo from the front shows the face");
+  if (small) problems.push(`${small} photos are too small`);
+  if (dark) problems.push(`${dark} photos were taken in too little light`);
+  if (gap > 2 * SITTING_MS) problems.push("There was a long break in the middle");
+  const fronts = frames.filter((f) => f.check?.skin && steps[f.bin]?.yaw === 0 && steps[f.bin]?.pitch === 0 && !["close", "hairline"].includes(steps[f.bin].pass));
+  if (fronts.length > 1 && lightChanged({ ...fronts[0].check, iso: fronts[0].iso, ms: fronts[0].exposure_ms }, { ...fronts.at(-1).check, iso: fronts.at(-1).iso, ms: fronts.at(-1).exposure_ms })) problems.push("The light changed during the scan");
+  const over = problems.length > 0; // Nothing taken later can repair these.
+  const missing = (test, spare = 0) => Math.max(0, steps.filter((x, i) => test(x) && !has.has(i)).length - spare);
+  const lacks = self
+    ? missing((x) => x.pitch === 0 && !x.profile) + missing((x) => x.pitch > 0, 1) + missing((x) => x.pitch < 0, 1)
+    : missing((x) => x.pass === "level") + missing((x) => x.pass === "end") + missing((x) => x.pass === "back", 1) + missing((x) => x.pass === "above", 1) + missing((x) => x.pass === "below", 1) + missing((x) => x.pass === "close", 1);
+  if (lacks) problems.push(`${lacks} needed ${lacks === 1 ? "photo is" : "photos are"} missing`);
+  return { good: !problems.length, over, problems };
 }

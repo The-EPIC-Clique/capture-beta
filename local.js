@@ -2,7 +2,7 @@
 // There is no upload code here, and the page's own rules (see build_phone.py) stop it from contacting any address.
 
 import { Zip, cleanJpeg, measureWav, sha256, sharpnessOf } from "./files.js";
-import { VERSION } from "./logic.js";
+import { AROUND_STEPS, FACE_STEPS, VERSION, headVerdict } from "./logic.js";
 import script from "./script.js";
 
 const SCOPES = ["body_likeness", "face_likeness", "voice_recording", "voice_synthesis"];
@@ -116,10 +116,10 @@ const routes = {
 
   async "GET people/:id"([id]) {
     const { manifest, indexes } = await change(({ get }) => person(get, id), "readonly");
-    const frames = (s) => (indexes[s]?.frames ?? []).map((f) => ({ id: f.id, pass: f.pass, bin: f.bin, sharpness: f.sharpness, image_size: f.image_size, taken_at: f.taken_at }));
+    const frames = (s) => (indexes[s]?.frames ?? []).map((f) => ({ id: f.id, pass: f.pass, bin: f.bin, sharpness: f.sharpness, image_size: f.image_size, taken_at: f.taken_at, iso: f.iso, exposure_ms: f.exposure_ms, check: f.check }));
     return {
       id, name: manifest.subject.display_name, self: manifest.capture_mode === "self", creator: manifest.consent.creator_name, scopes: manifest.consent.scopes,
-      done: { body: frames("body"), head: frames("head"), expressions: frames("expressions"), portraits: (indexes.portraits?.shots ?? []).map((s) => s.id) },
+      done: { lens: indexes.head?.camera === "rear_telephoto" ? "telephoto" : "wide", body: frames("body"), head: frames("head"), expressions: frames("expressions"), portraits: (indexes.portraits?.shots ?? []).map((s) => s.id) },
       voice: {
         noise_floor_dbfs: indexes.voice?.noise_floor_dbfs ?? null,
         takes: Object.fromEntries((indexes.voice?.takes ?? []).filter((t) => t.selected).map((t) => [t.line_id, t])),
@@ -149,13 +149,13 @@ const routes = {
         index.shots.push({ id: name, image: `portraits/images/${name}.jpg`, image_size: size, intrinsics, intrinsics_source, upright_rotation_cw_deg: lens.upright, distance_m: null, depth: null });
         p.manifest.sections.portraits = { index: "portraits/portraits.json", count: index.shots.length };
       } else {
-        const index = (p.indexes[section] ??= { section, camera: p.manifest.capture_mode === "self" ? "front_wide" : "rear_wide", pose_space: "none", exposure_locked: false, white_balance_locked: false, frames: [] });
+        const index = (p.indexes[section] ??= { section, camera: p.manifest.capture_mode === "self" ? "front_wide" : info.lens === "telephoto" ? "rear_telephoto" : "rear_wide", pose_space: "none", exposure_locked: false, white_balance_locked: false, frames: [] });
         name = String(Math.max(-1, ...index.frames.map((x) => Number(x.id))) + 1).padStart(6, "0");
         index.white_balance_locked ||= info.white_balance_locked === true;
         index.frames.push({
           id: name, pass: info.pass, timestamp_s: number(info.timestamp_s) ?? 0, image: `${section}/images/${name}.jpg`, image_size: size, intrinsics, intrinsics_source,
           camera_to_pose_space: null, upright_rotation_cw_deg: lens.upright, exposure_ms: lens.exposure ? lens.exposure * 1000 : null, iso: lens.iso, tracking: "none",
-          sharpness, heading_deg: number(info.heading_deg), elevation_deg: number(info.elevation_deg), taken_at: now(), bin: info.bin ?? null, head_pose: info.head_pose ?? null, depth: null, face: null,
+          sharpness, heading_deg: number(info.heading_deg), elevation_deg: number(info.elevation_deg), taken_at: now(), bin: info.bin ?? null, head_pose: info.head_pose ?? null, check: info.check ?? null, depth: null, face: null,
         });
         p.manifest.sections[section] = { index: `${section}/frames.json`, count: index.frames.length };
       }
@@ -239,7 +239,7 @@ export async function planExport(id, partSize, capped = false) {
   const json = (x) => new TextEncoder().encode(JSON.stringify(x)).buffer;
   const small = new Map([["manifest.json", json(manifest)]]);
   for (const [name, index] of Object.entries(indexes)) {
-    if (manifest.sections[name]) small.set(manifest.sections[name].index, json(index));
+    if (manifest.sections[name]) small.set(manifest.sections[name].index, json(name === "head" ? { ...index, verdict: headVerdict(index.frames, manifest.capture_mode === "self") } : index));
   }
   if (manifest.sections.voice) small.set("voice/script.json", json(script));
   const listed = [
@@ -288,13 +288,14 @@ export async function planExport(id, partSize, capped = false) {
 /** The photos the face is built from: the sharpest one of each head position. Scans from before there were positions keep all. */
 export function facePhotos(frames) {
   const best = new Map();
-  for (const f of frames) if (f.pass === "turn" && !(best.get(f.bin)?.sharpness >= f.sharpness)) best.set(f.bin, f);
+  for (const f of frames) if (f.pass !== "free" && Number.isInteger(f.bin) && !(best.get(f.bin)?.sharpness >= f.sharpness)) best.set(f.bin, f);
   return best.size ? [...best.values()].sort((a, b) => a.bin - b.bin) : frames;
 }
 
 /**
  * One file under `limit` bytes with only the face photos, small enough to attach in a chat. It is a bundle like any other.
- * Photos keep all their pixels. When they don't fit, they are compressed again, all by the same amount and no more than needed.
+ * Photos stay untouched when they fit. Otherwise the ones the likeness depends on, from the front and close up, keep all their
+ * pixels and are compressed no more than needed. The others only give the shape, so they are saved at half the width and height.
  */
 export async function faceFile(id, limit, progress) {
   const { manifest, indexes } = await change(({ get }) => person(get, id), "readonly");
@@ -307,29 +308,36 @@ export async function faceFile(id, limit, progress) {
   };
   const signature = manifest.consent.signature_file, signed = signature ? await load(signature) : null;
   const room = limit - (signed?.byteLength ?? 0) - 60_000 - 2_000 * frames.length; // The lists and the consent.
+  const self = manifest.capture_mode === "self", steps = self ? FACE_STEPS : AROUND_STEPS;
+  const main = frames.map((f) => { const x = steps[f.bin]; return !!x && (x.pass === "close" || (x.pitch === 0 && Math.abs(x.yaw) <= 45 && !["end", "hairline"].includes(x.pass))); });
+  const of = (i, q) => (main[i] ? q : Math.min(0.85, q + 0.05)), size = (i) => (main[i] || !main.includes(true) ? 1 : 0.5);
   let photos = [], total = 0, quality = null;
   for (const f of frames) total += (await load(f.image)).byteLength;
 
   if (total > room) {
     const canvas = document.createElement("canvas"), g = canvas.getContext("2d");
-    const squeeze = async (f, q) => {
+    g.imageSmoothingQuality = "high";
+    const squeeze = async (i, q) => {
+      const f = frames[i];
       const picture = await createImageBitmap(new Blob([await load(f.image)], { type: "image/jpeg" }));
-      if (canvas.width !== picture.width || canvas.height !== picture.height) { canvas.width = picture.width; canvas.height = picture.height; }
-      g.drawImage(picture, 0, 0);
+      const [w, hgt] = [picture.width, picture.height].map((v) => Math.round(v * size(i)));
+      if (canvas.width !== w || canvas.height !== hgt) { canvas.width = w; canvas.height = hgt; g.imageSmoothingQuality = "high"; }
+      g.drawImage(picture, 0, 0, w, hgt);
       picture.close();
       const blob = await new Promise((ok) => canvas.toBlob(ok, "image/jpeg", q));
       if (!blob) throw new Error("The phone ran out of memory. Close other apps and try again.");
       return blob.arrayBuffer();
     };
-    // Three photos from across the scan tell how much is needed. Then all of them, and once more if that was a bit off.
+    // A few photos of each kind tell how much is needed. Then all of them, and once more if that was a bit off.
     const tries = Array.from({ length: 34 }, (_, i) => (96 - 2 * i) / 100);
-    const some = [...new Set([0, Math.floor(frames.length / 2), frames.length - 1])].map((i) => frames[i]);
+    const pick = (kind) => { const l = frames.map((_, i) => i).filter((i) => main[i] === kind); return [...new Set([0, l.length >> 1, l.length - 1].map((k) => l[k]))].filter((i) => i !== undefined).map((i) => [i, l.length]); };
+    const some = [pick(true), pick(false)];
     let at = 0;
     for (let end = tries.length - 1; at < end;) {
       const middle = Math.floor((at + end) / 2);
-      let size = 0;
-      for (const f of some) size += (await squeeze(f, tries[middle])).byteLength;
-      if (size / some.length * frames.length < room * 0.95) end = middle;
+      let sum = 0;
+      for (const kind of some) for (const [i, many] of kind) sum += (await squeeze(i, of(i, tries[middle]))).byteLength / kind.length * many;
+      if (sum < room * 0.95) end = middle;
       else at = middle + 1;
     }
     for (; ; at += 1) {
@@ -337,8 +345,8 @@ export async function faceFile(id, limit, progress) {
       quality = tries[at];
       photos = [];
       total = 0;
-      for (const f of frames) {
-        const buffer = await squeeze(f, quality);
+      for (const i of frames.keys()) {
+        const buffer = await squeeze(i, of(i, quality));
         photos.push(buffer);
         total += buffer.byteLength;
         progress(photos.length / frames.length);
@@ -353,7 +361,11 @@ export async function faceFile(id, limit, progress) {
   const put = async (path, buffer) => { sums.push([path, await sha256(buffer)]); zip.add(`${id}/${path}`, buffer); };
   await put("manifest.json", json({ ...manifest, sections: { head: { ...manifest.sections.head, count: frames.length } } }));
   if (signed) await put(signature, signed);
-  await put("head/frames.json", json({ ...indexes.head, frames: frames.map((f) => (quality ? { ...f, recompressed: quality } : f)) }));
+  await put("head/frames.json", json({ ...indexes.head, verdict: headVerdict(indexes.head.frames, self), frames: frames.map((f, i) => {
+    if (!quality) return f;
+    const k = size(i), image_size = f.image_size.map((v) => Math.round(v * k));
+    return { ...f, image_size, intrinsics: f.intrinsics?.map((v) => v * k) ?? null, recompressed: of(i, quality), scaled: k };
+  }) }));
   for (const [i, f] of frames.entries()) await put(f.image, photos[i]);
   sums.sort(([a], [b]) => (a < b ? -1 : 1));
   zip.add(`${id}/files.sha256`, new TextEncoder().encode(sums.map(([p, s]) => `${s}  ${p}\n`).join("")).buffer);
@@ -364,6 +376,6 @@ export async function faceFile(id, limit, progress) {
 
 /** Size and camera settings of a photo that isn't kept. */
 export async function readPhoto(blob) {
-  const { width, height, iso } = cleanJpeg(await asJpeg(blob));
-  return { size: [width, height], iso };
+  const { width, height, iso, exposure } = cleanJpeg(await asJpeg(blob));
+  return { size: [width, height], iso, ms: exposure ? exposure * 1000 : null };
 }

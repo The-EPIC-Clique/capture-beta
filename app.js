@@ -1,4 +1,4 @@
-import { Coverage, FACE_STEPS, GOOD_ISO, Steady, VERSION, area, cameraDirection, encodeWav, framing, headAngles, headHint, inPosition, isBlurred, lightProblem, makesFace, parseHeight, samePlace, takeProblem } from "./logic.js";
+import { AROUND_STEPS, Coverage, FACE_STEPS, LENSES, MAX_ISO, SITTING_MS, Steady, VERSION, aimProblem, area, atStep, cameraDirection, encodeWav, faceShare, framing, headAngles, headHint, headVerdict, inPassing, inPosition, isBlurred, lastTaken, lightProblem, makesFace, parseHeight, photoProblem, sameSitting, softnessOf, takeProblem, tolerated, walkHint, wrap } from "./logic.js";
 import { guideHead } from "./guide.js";
 import { music } from "./music.js";
 import { tracker } from "./tracker.js";
@@ -73,7 +73,7 @@ function toast(text) {
 }
 
 const attempt = (fn) => async (...args) => {
-  try { return await fn(...args); } catch (e) { toast(e.message || String(e)); }
+  try { return await fn(...args); } catch (e) { if (!e.outdated) toast(e.message || String(e)); }
 };
 
 // The code comes from the QR link. It is kept for this tab only, so a reload still works.
@@ -204,8 +204,9 @@ const home = attempt(async () => {
       : h("p", { class: "dim" }, "Everything goes straight to your PC. Nothing is kept on this phone or sent anywhere else."),
     PHONE && !(navigator.standalone || matchMedia("(display-mode: standalone)").matches) ? h("p", { class: "statement" }, h("b", {}, "Do this first: "),
       "tap Safari's Share button, choose Add to Home Screen, and open 3D Capture from there. Scans made in this tab don't move over. In a normal tab the iPhone can clear unsaved scans after about a week without opening this page, and a private tab loses them when it closes.") : null,
-    PHONE ? h("button", { class: "go wide", onclick: selfConsentScreen }, "Scan yourself") : null,
-    h("button", { class: PHONE ? "wide" : "go wide", onclick: consentScreen }, PHONE ? "Scan someone who is with you" : "Add a person"),
+    h("button", { class: "go wide", onclick: consentScreen }, PHONE ? "Scan someone who is with you" : "Add a person"),
+    PHONE ? h("p", { class: "dim" }, "Best quality. One person sits still, the other moves the phone. To get scanned yourself, hand someone your phone.") : null,
+    PHONE ? h("button", { class: "wide", onclick: selfConsentScreen }, "Scan yourself, alone") : null,
     PHONE ? h("button", { class: "wide", onclick: inviteScreen }, "Invite someone to scan themselves") : null,
     start.people.length ? h("h2", {}, "People") : null,
     start.people.map((p) => h("button", { class: "item", onclick: () => person(p.id) },
@@ -341,12 +342,13 @@ const person = attempt(async (id) => {
   const portraits = PORTRAITS.filter(([p]) => (p.startsWith("face_") ? yes.face_likeness : yes.body_likeness && (yes.face_likeness || p === "back")));
   const row = (n, title, note, ok, go) => h("button", { class: `item module m${n}`, disabled: !ok, onclick: go },
     h("b", {}, `0${s.self ? Math.max(1, n - 2) : n}`), h("span", {}, title, h("small", {}, ok ? note : s.self ? "You left this off" : "They did not agree to this")), "›");
-  const count = (k) => s.done[k].length;
+  const count = (k) => s.done[k].length, verdict = headVerdict(s.done.head, s.self);
+  const headNote = !count("head") ? (s.self ? "About a minute, front camera" : "About two minutes, back camera") : verdict.good ? "Good scan" : `Not good enough: ${verdict.problems.join(", ").toLowerCase()}`;
   menu(
     h("h1", {}, s.name),
     s.self ? null : row(1, "Body scan", `${count("body")} of about 72 photos`, yes.body_likeness, () => orbit(s, "body")),
-    s.self ? row(2, "Face scan", `${new Set(s.done.head.filter((f) => f.pass === "turn").map((f) => f.bin)).size} of ${FACE_STEPS.length} positions`, yes.face_likeness, () => guided(s, "head"))
-      : row(2, "Head scan", `${count("head")} of about 45 photos`, yes.face_likeness, () => orbit(s, "head")),
+    s.self ? row(2, "Face scan", headNote, yes.face_likeness, () => guided(s, "head"))
+      : row(2, "Head scan", PHONE ? headNote : `${count("head")} of about 45 photos`, yes.face_likeness, () => (PHONE ? around(s) : orbit(s, "head"))),
     s.self ? null : row(3, "Portraits", `${count("portraits")} of ${portraits.length} photos`, portraits.length > 0, () => poses(s, "portraits", portraits)),
     row(4, "Expressions", `${new Set(s.done.expressions.map((f) => f.pass)).size} of ${EXPRESSIONS.length} faces`, yes.face_likeness, () => (s.self ? guided(s, "expressions") : poses(s, "expressions", EXPRESSIONS))),
     row(5, "Voice script", `${Object.keys(s.voice.takes).length} of ${script.lines.length} lines`, yes.voice_recording, () => voiceScreen(s)),
@@ -382,11 +384,14 @@ function saveButtons(s) {
   const whole = (main) => h("button", { class: main ? "go wide" : "wide", onclick: busy(() => saveScreen(s)) }, s.self ? `Send everything to ${s.creator}` : "Save everything to a file");
   const parts = () => h("button", { class: "wide", onclick: busy(() => saveScreen(s, true)) }, "Everything for Claude, in several files");
   // Someone who was invited sends the scan to a person, not to Claude.
-  const claude = s.done.head.length > 0 && !invite;
+  const some = s.done.head.length > 0, good = headVerdict(s.done.head, s.self).good, claude = some && good && !invite;
   const others = () => menu(h("h1", {}, "Other ways to save"),
     h("p", {}, "These have everything: all photos, expressions and voice at full quality. A big scan comes out as several files."),
-    claude ? whole() : null, parts(), h("button", { class: "wide", onclick: () => person(s.id) }, "Back"));
-  return [claude ? face(true) : whole(true), !claude && s.done.head.length ? face() : null, h("button", { class: "wide", onclick: others }, "Other ways to save")];
+    some && !good ? h("p", { class: "bad" }, "The head scan in it did not pass the check, so don't build a head from it.") : null,
+    claude || (some && !good) ? whole() : null, parts(), h("button", { class: "wide", onclick: () => person(s.id) }, "Back"));
+  // A scan that would give a bad head is not offered. The way out is to do it again.
+  if (some && !good) return [h("p", { class: "bad" }, "The head scan isn't good enough to send yet. Open it above to fix it or do it again."), h("button", { class: "wide", onclick: others }, "Other ways to save")];
+  return [claude ? face(true) : whole(true), !claude && some ? face() : null, h("button", { class: "wide", onclick: others }, "Other ways to save")];
 }
 
 /** One small file with only the face photos, to attach in a chat. */
@@ -459,21 +464,39 @@ async function saveScreen(s, claude = false) {
 // ---------- camera ----------
 
 const camera = {
-  stream: null, still: null, options: undefined, whiteBalanceLocked: false,
+  stream: null, turn: 0, still: null, options: undefined, whiteBalanceLocked: false,
 
-  async open(video, front = false) {
+  async open(video, front = false, lens = "wide") {
+    this.close();
     if (!navigator.mediaDevices?.getUserMedia) throw new Error("Safari is not allowing the camera on this page. Use the iPhone Camera button below.");
-    const want = (extra) => navigator.mediaDevices.getUserMedia({ audio: false, video: { width: { ideal: 4032 }, height: { ideal: 3024 }, ...extra } });
-    this.stream = await want({ facingMode: { ideal: front ? "user" : "environment" } });
-    // The combined camera can switch lenses in the middle of a scan. The plain back camera can't.
-    const plain = !front && (await navigator.mediaDevices.enumerateDevices()).find((d) => d.kind === "videoinput" && /^back camera$/i.test(d.label));
-    if (plain && this.stream.getVideoTracks()[0].getSettings().deviceId !== plain.deviceId) {
-      this.close();
-      this.stream = await want({ deviceId: { exact: plain.deviceId } });
+    // Leaving the screen or opening another camera in the meantime makes this one outdated. Then its picture is switched off again.
+    const mine = this.turn;
+    const want = async (extra) => {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { width: { ideal: 4032 }, height: { ideal: 3024 }, ...extra } });
+      if (mine !== this.turn) { stream.getTracks().forEach((t) => t.stop()); throw Object.assign(new Error("The camera was closed."), { outdated: true }); }
+      this.stream?.getTracks().forEach((t) => t.stop());
+      return this.stream = stream;
+    };
+    await want({ facingMode: { ideal: front ? "user" : "environment" } });
+    this.lens = "wide";
+    if (!front) {
+      // The combined camera can switch lenses in the middle of a scan. The separate ones can't.
+      const all = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === "videoinput"), named = (name) => all.find((d) => name.test(d.label));
+      const use = async (d) => { if (d && this.stream.getVideoTracks()[0].getSettings().deviceId !== d.deviceId) await want({ deviceId: { exact: d.deviceId } }); };
+      const long = lens === "telephoto" && named(/^back telephoto camera$/i);
+      if (long) {
+        try {
+          await use(long);
+          // The longest lenses can't focus at arm's length.
+          if (!(this.stream.getVideoTracks()[0].getCapabilities?.().focusDistance?.min > 0.75)) this.lens = "telephoto";
+        } catch (e) { if (e.outdated) throw e; }
+      }
+      if (this.lens === "wide") await use(named(/^back camera$/i));
     }
     video.classList.toggle("mirror", front); // Only the preview. Saved photos are not mirrored.
     video.srcObject = this.stream;
     await video.play();
+    if (mine !== this.turn) throw Object.assign(new Error("The camera was closed."), { outdated: true });
     this.video = video;
     this.front = front;
     this.weak = false;
@@ -493,9 +516,9 @@ const camera = {
 
   /** Starts over, for when an iPhone comes back from the background with a camera that only gives small pictures. */
   async reopen() {
-    const { video, front } = this;
-    this.close();
-    await this.open(video, front);
+    const { video, front, lens, whiteBalanceLocked } = this;
+    await this.open(video, front, lens);
+    if (whiteBalanceLocked) await this.lock();
   },
 
   /** Keeps colors the same all the way around, where Safari allows it. */
@@ -531,6 +554,7 @@ const camera = {
   },
 
   close() {
+    this.turn += 1;
     this.stream?.getTracks().forEach((t) => t.stop());
     this.stream = null;
   },
@@ -562,6 +586,7 @@ const cue = {
     }
   },
   took() { this.notes([[81, 0, 0.16], [88, 0.09, 0.32]]); },
+  again() { this.notes([[62, 0, 0.14], [57, 0.12, 0.26]], 0.2); },
   finished() { this.notes([[74, 0, 0.3], [78, 0.12, 0.3], [81, 0.24, 0.3], [86, 0.36, 0.9]]); },
   /** Only voices stored on the device. Some browsers have others that send the text to a server. */
   say(text) {
@@ -735,7 +760,7 @@ function orbit(s, section) {
   };
   refresh();
   camera.open(video).then(() => {
-    if (closed) return camera.close();
+    if (closed) return;
     main.disabled = false;
     say.textContent = "Tap Start, then take the first photo from the front";
   }).catch((e) => { say.textContent = e.name === "NotAllowedError" ? "Camera access was refused. Reload the page and tap Allow." : e.message; });
@@ -805,21 +830,430 @@ function poses(s, section, list) {
   );
   leave = () => { closed = true; outbox.listeners.delete(refresh); camera.close(); };
   refresh();
-  camera.open(video).then(() => { if (closed) camera.close(); else take.disabled = false; })
-    .catch((e) => toast(e.name === "NotAllowedError" ? "Camera access was refused. Reload the page and tap Allow." : e.message));
+  camera.open(video).then(() => { take.disabled = false; })
+    .catch((e) => e.outdated || toast(e.name === "NotAllowedError" ? "Camera access was refused. Reload the page and tap Allow." : e.message));
+}
+
+// ---------- scanning someone who sits still ----------
+
+const looking = document.createElement("canvas");
+
+/** Measures a finished photo: the face's size, how sharp it is, the eyes and mouth, and the light on the skin. */
+async function inspect(landmarker, blob, near) {
+  const camera = await store.readPhoto(blob), picture = await createImageBitmap(blob);
+  try {
+    let face = null;
+    if (landmarker) face = tracker.look(landmarker, picture, performance.now(), true);
+    const pose = face && headAngles(face.matrix), side = Math.min(picture.width, picture.height), long = Math.max(picture.width, picture.height);
+    const pixels = (pose ? faceShare(pose.distance, picture.width, picture.height) : near ?? 0.35) * long;
+    // Sharpness is judged on the face alone and always at the same scale. The background is allowed to be soft.
+    const size = 490, cut = Math.min(side, pixels * 0.7), x = (picture.width - side) / 2 + (face?.x ?? 0.5) * side - cut / 2, y = (picture.height - side) / 2 + (face?.y ?? 0.5) * side - cut / 2;
+    looking.width = looking.height = size;
+    const g = looking.getContext("2d", { willReadFrequently: true });
+    g.imageSmoothingQuality = "high";
+    g.drawImage(picture, x, y, cut, cut, 0, 0, size, size);
+    const soft = softnessOf(g.getImageData(0, 0, size, size).data, size), shape = face?.shapes ?? {};
+    return {
+      ...camera, found: !!face, pose, face_px: Math.round(pixels), skin: face?.skin ?? null, soft: Math.round(soft * 1000) / 1000,
+      blink: Math.min(shape.eyeBlinkLeft ?? 0, shape.eyeBlinkRight ?? 0), mouth: Math.max(shape.jawOpen ?? 0, ((shape.mouthSmileLeft ?? 0) + (shape.mouthSmileRight ?? 0)) / 2 - 0.25),
+    };
+  } finally { picture.close(); }
+}
+
+/** What is kept of the measurements, beside the photo. */
+const kept = (c) => ({ found: c.found, face_px: c.face_px, skin_mm_per_px: c.face_px ? Math.round(17800 / c.face_px) / 100 : null, soft: c.soft, skin: c.skin, blink: c.blink });
+
+/** The person sits still and a helper moves the back camera around them. Every photo takes itself and is looked at before it counts. */
+function around(s) {
+  const steps = AROUND_STEPS, numbers = new Map(steps.map((x, i) => [x.id, i])), order = [...steps];
+  const got = new Set(s.done.head.map((f) => steps[f.bin]?.id).filter(Boolean));
+  if (s.done.head.length) {
+    const verdict = headVerdict(s.done.head, false);
+    if (verdict.good) return verdictScreen(s, verdict);
+    if (verdict.over || !sameSitting(s.done.head)) return restartScreen(s);
+  }
+  const good = s.done.head.filter((f) => f.check).map((f) => ({ ...f.check, iso: f.iso, ms: f.exposure_ms, ...steps[f.bin] }));
+  const skipped = new Set(), tries = new Map(), steady = new Steady(5, 0.8, 220);
+  let landmarker = null, running = false, closed = false, busyNow = false, lit = false, frame = 0, turned = null, still = false, sensors = false, moved = 0;
+  let live = null, face = null, zero = null, looks = 0, base = null, strayed = 0, stepSince = 0, seenAt = 0, spoken = "", tookAt = -1e9, note = null, wrote = 0, stillSince = 0, renewing = false, renewedAt = 0, restarts = 0;
+  let lastPhoto = lastTaken(s.done.head), lightFails = 0, smallFails = 0, waitUntil = 0, fellBack = false;
+
+  const video = h("video", { muted: true, playsInline: true, autoplay: true });
+  const oval = h("canvas", { class: "oval", "aria-hidden": "true" }), map = h("canvas", { class: "map", width: 300, height: 300, "aria-hidden": "true" });
+  const say = h("div", { class: "say", role: "status" }, "Getting ready"), arrow = h("div", { class: "arrow", "aria-hidden": "true" });
+  const stage = h("div", { class: "stage tall" }, video, oval, say, arrow, map);
+  const info = h("p", {}), warn = h("p", { class: "bad" }), status = h("p", { class: "dim status" });
+  const main = h("button", { class: "go wide", disabled: true, onclick: attempt(async () => (running ? pause() : begin())) }, "Start");
+  const now = h("button", { class: "wide", hidden: true, onclick: () => { const c = current(); if (c && running && !busyNow) shoot(c, true); } }, "Take this photo now");
+  const skip = h("button", { class: "wide", hidden: true, onclick: () => { const c = current(); if (c) { skipped.add(c.id); next(); } } }, "Skip this photo");
+
+  /** After a call or another app the phone can measure directions from a new zero, and they may sit differently. */
+  const onHide = () => { if (document.hidden) { if (running) pause(); zero = turned = null; looks = strayed = 0; } };
+  document.addEventListener("visibilitychange", onHide);
+
+  const setup = h("div", { class: "statement", hidden: got.size > 0 }, h("b", {}, "Set up: "), "they sit in a chair facing a big window in daylight, with room to walk all the way around. No direct sun. No glasses, hat or hood, neck bare. They look at one spot straight ahead, not at the phone, mouth closed, and hold still for about two minutes. You move, they don't.");
+
+  const clear = h("button", { class: "wide", hidden: true, onclick: attempt(async () => { if (await ask("Delete these photos and start over?", "Delete them")) await startOver(s); }) }, "Delete these photos and start over");
+  const current = () => order.find((x) => !got.has(x.id) && !skipped.has(x.id));
+  const refresh = () => { info.textContent = `${got.size} of ${steps.length} photos`; clear.hidden = !got.size || running; };
+
+  const onTurn = (e) => { if (e.alpha == null) return; sensors = true; turned = cameraDirection(e.alpha, e.beta, e.gamma); };
+  const onMove = (e) => {
+    const r = e.rotationRate, a = e.acceleration;
+    moved = performance.now();
+    if (r) still = steady.update(Math.hypot(r.alpha, r.beta, r.gamma), Math.hypot(a?.x ?? 0, a?.y ?? 0, a?.z ?? 0), moved);
+  };
+
+  async function begin() {
+    // Safari only asks for motion access straight after a tap.
+    if (typeof DeviceMotionEvent !== "undefined" && DeviceMotionEvent.requestPermission) {
+      if (await DeviceMotionEvent.requestPermission().catch(() => "denied") !== "granted") {
+        warn.textContent = "The scan needs motion access to know where you are around them. Close this page completely, open it again and tap Allow.";
+        return;
+      }
+    }
+    addEventListener("deviceorientation", onTurn);
+    addEventListener("devicemotion", onMove);
+    cue.open();
+    if (got.size && Date.now() - lastPhoto > SITTING_MS) return restart();
+    if (!lit && !await checkLight()) return;
+    if (closed) return;
+    warn.textContent = "";
+    keepAwake(true);
+    running = setup.hidden = true;
+    scrollTo(0, 0);
+    seenAt = performance.now();
+    main.textContent = "Pause";
+    next();
+  }
+
+  const restart = attempt(async () => { await outbox.empty(); restartScreen(await api("GET", `people/${s.id}`)); });
+
+  function pause(text = "Paused") {
+    running = false;
+    keepAwake(false);
+    now.hidden = skip.hidden = true;
+    main.textContent = got.size ? "Continue" : "Start";
+    say.textContent = text;
+    note = null;
+  }
+
+  /** Takes a test photo and refuses to start without enough light. The lens that magnifies needs more of it, so the main one gets a try too. */
+  async function checkLight() {
+    main.disabled = busyNow = true;
+    warn.textContent = "";
+    say.textContent = "Checking the light. Point the phone at their face";
+    try {
+      let test;
+      // Back to the better lens, in case there is more light now.
+      if (fellBack && !got.size) { await camera.open(video, false, "telephoto"); await new Promise((ok) => setTimeout(ok, 700)); }
+      for (;;) {
+        test = await store.readPhoto(await camera.shoot());
+        if (area(test.size) < 6e6) { await camera.reopen(); test = await store.readPhoto(await camera.shoot()); }
+        if (closed) return false;
+        if (camera.lens !== "telephoto" || (area(test.size) >= 6e6 && !lightProblem(test)) || got.size) break;
+        await camera.open(video, false, "wide");
+        fellBack = true;
+        await new Promise((ok) => setTimeout(ok, 700)); // Let it settle on an exposure.
+      }
+      const small = area(test.size) < 6e6, dark = lightProblem(test) ?? (test.iso ? null : tooDark(video) ? "Too dark for a sharp face" : null);
+      if (small || dark) {
+        say.textContent = small ? "The camera only gives small photos" : dark;
+        warn.textContent = small ? `${megapixels(test.size)} megapixels instead of about 12. Close every other app that uses the camera, turn off Low Power Mode, swipe this app away and open it again.`
+          : `The scan can't start like this, because the phone would smear the skin. Sit them facing a big window in daylight, or move closer to it, then tap Check again.${test.iso ? ` Light reading: ISO ${Math.round(test.iso)}, it has to be ${MAX_ISO} or less.` : ""}`;
+        cue.say(say.textContent);
+        main.textContent = "Check again";
+        return false;
+      }
+      await camera.lock();
+      return lit = true;
+    } finally { main.disabled = busyNow = false; }
+  }
+
+  function next() {
+    const step = current();
+    stepSince = performance.now();
+    stillSince = 0;
+    now.hidden = skip.hidden = true;
+    refresh();
+    if (!step) return finish();
+    const words = { level: "Walk around them slowly at eye level. Stop at each photo", back: "Keep going, around the back", above: "Now from above. Raise the phone and tilt it down", below: "Now from below. Lower the phone and tilt it up", close: "Now closer, for the skin", crown: "Now the top of the head. Hold the phone above it, pointing straight down", hairline: "Ask them to push their hair off the forehead and hold it", end: "Hair back to normal. One last photo from the front" }[step.pass];
+    if (step.pass !== spoken) {
+      spoken = step.pass;
+      cue.say(words);
+      waitUntil = ["hairline", "end"].includes(step.pass) ? stepSince + 5000 : 0; // Time for hands and hair.
+    }
+  }
+
+  const finish = attempt(async () => {
+    pause("Checking the scan");
+    main.disabled = true;
+    await outbox.empty();
+    if (closed) return;
+    main.disabled = false;
+    if (current()) return; // A photo could not be stored after all.
+    const fresh = await api("GET", `people/${s.id}`), verdict = headVerdict(fresh.done.head, false);
+    if (verdict.good) cue.finished();
+    if (!closed) verdictScreen(fresh, verdict);
+  });
+
+  /** Something was wrong with a photo. Says it, and makes sure nobody gets stuck. */
+  async function reject(step, problem) {
+    const n = (tries.get(step.id) ?? 0) + 1;
+    tries.set(step.id, n);
+    note = { text: `${problem.text}. Taking it again`, until: performance.now() + 1800 };
+    cue.again();
+    if (n === 1 || n % 3 === 0) cue.say(problem.text);
+    lightFails = problem.kind === "light" ? lightFails + 1 : 0;
+    smallFails = problem.kind === "small" ? smallFails + 1 : 0;
+    if (problem.kind === "small" && smallFails < 3) await camera.reopen();
+    else if (problem.kind === "small") { pause("The camera only gives small photos"); warn.textContent = "Close this app completely, open it again and carry on within a few minutes. Your photos are kept."; }
+    if (lightFails >= 4) { pause("The light changed"); warn.textContent = "The light on the face is different from the first photo. Bring it back to how it was and tap Continue, or go back, delete these photos and start over."; lightFails = 0; }
+    if (problem.kind === "dark" && n >= 3) { lit = false; pause("Too dark now"); warn.textContent = "The light got weaker. Bring it back, then tap Continue."; }
+    skip.hidden = n < 3;
+  }
+
+  async function shoot(step, byHand = false) {
+    busyNow = true;
+    say.textContent = "Hold still";
+    const where = view(), want = LENSES[camera.lens];
+    try {
+      const blob = await camera.shoot();
+      if (closed) return;
+      const check = await inspect(landmarker, blob, want.size[0]);
+      if (closed) return;
+      let problem = photoProblem(step, check, { pixels: want.pixels }, good);
+      // The tracker's angle in the photo itself: the phone may have moved on while the photo was taken.
+      if (!problem && check.pose && inPassing(step) && Math.abs(step.yaw) <= 45 && base && Math.abs(wrap(check.pose.yaw - base.yaw - step.yaw)) > 13) problem = { kind: "moved", text: "The phone moved" };
+      if (!problem && camera.weak) problem = { kind: "small", text: "The camera didn't give a real photo" };
+      if (!problem && byHand && step.pass !== "crown" && where && (sensors || live) && (Math.abs(wrap(step.yaw - where.yaw)) > 20 || Math.abs(step.pitch - where.pitch) > 20)) problem = { kind: "place", text: "That isn't the spot for this photo. Follow the arrow" };
+      const flag = problem && tolerated(step, problem, check, tries.get(step.id) ?? 0) ? problem.kind : null;
+      if (problem && !flag) return await reject(step, problem);
+      const angles = check.pose ? { yaw: check.pose.yaw - (base?.yaw ?? 0), pitch: check.pose.pitch - (base?.pitch ?? 0) } : where;
+      cue.took();
+      tookAt = performance.now();
+      lastPhoto = Date.now();
+      lightFails = smallFails = 0;
+      got.add(step.id);
+      good.push({ ...{ ...kept(check), flag }, iso: check.iso, ms: check.ms, ...step });
+      outbox.add({
+        path: `people/${s.id}/photo/head`, blob,
+        info: {
+          pass: step.pass, bin: numbers.get(step.id), timestamp_s: tookAt / 1000, lens: camera.lens, white_balance_locked: camera.whiteBalanceLocked, heading_deg: turned?.heading, elevation_deg: turned?.elevation, check: { ...kept(check), flag },
+          head_pose: angles && { yaw_deg: angles.yaw, pitch_deg: angles.pitch, roll_deg: check.pose?.roll ?? null, matrix: face?.matrix ?? null, exact: !!check.pose && !byHand },
+        },
+        failed() { got.delete(step.id); pause("That photo could not be stored"); refresh(); },
+      });
+      if (running) next();
+    } catch (e) { if (!e.outdated) toast(e.message); } finally { busyNow = false; stillSince = 0; }
+  }
+
+  /** Where the camera sees the head from. Near the front the tracker knows, further around the phone's own turning carries on from there. */
+  function view() {
+    const sensed = turned && zero !== null ? { yaw: wrap(turned.heading - zero), pitch: -turned.elevation } : null;
+    if (live && Math.abs(live.yaw) < 50) return { yaw: live.yaw, pitch: live.pitch, elevation: turned?.elevation ?? null };
+    return sensed ? { ...sensed, elevation: turned.elevation } : live ? { yaw: live.yaw, pitch: live.pitch, elevation: null } : null;
+  }
+
+  /** Decides from the latest look whether to take a photo, and what to say. */
+  function judge(at) {
+    const step = current(), waited = at - stepSince;
+    if (!step) return null;
+    if (at < waitUntil) return { text: `${step.pass === "hairline" ? "Hair off the forehead, please" : "Hair back to normal"}. Photo in ${Math.ceil((waitUntil - at) / 1000)}`, arrow: null };
+    const here = view(), want = LENSES[camera.lens], tracked = live && Math.abs(live.yaw) < 55;
+    now.hidden = waited < (sensors ? 12000 : 3000) || (Math.abs(step.yaw ?? 180) <= 45 && !live);
+    if (!sensors && at - moved > 4000 && waited > 4000 && Math.abs(step.yaw ?? 180) > 45) return { text: "This phone gives no motion data. Go there and tap Take this photo now", arrow: null };
+    if (step.pass !== "crown" && step.pass !== "back" && !base) return { text: "Start in front of them, at eye level, with their face in the oval", arrow: null };
+    if (!here) return { text: "Point the phone at their face from the front", arrow: null };
+    if (strayed && at - strayed > 700) return { text: "They moved their head. Ask them to look at their spot again", arrow: null };
+    const steadyNow = still || (!moved && stillSince && at - stillSince > 350);
+    if (step.pass !== "crown") {
+      if (!tracked && Math.abs(here.yaw) < 35 && Math.abs(here.pitch) < 35) return { text: "I can't see their face. Put it in the oval", arrow: null };
+      if (tracked) {
+        const problem = aimProblem(face, faceShare(live.distance, video.videoWidth, video.videoHeight), step.pass === "close" ? want.close : want.size);
+        if (problem) return { text: problem, arrow: null, off: true };
+      }
+    }
+    // Any position still missing counts when passing by, not only the one being asked for.
+    const hit = atStep(step, here) ? step : inPassing(step) ? order.find((x) => inPassing(x) && !got.has(x.id) && atStep(x, here)) : null;
+    if (!hit) return walkHint(step, here);
+    if (steadyNow) { shoot(hit); return { text: "Hold still", arrow: null }; }
+    return { text: hit.pass === "back" || Math.abs(hit.yaw ?? 180) > 55 ? "Circle on their head, same distance. Hold still" : "Hold still", arrow: null };
+  }
+
+  function track(at) {
+    face = null;
+    try { face = tracker.look(landmarker, video, at); } catch { landmarker.failed = true; }
+    // From behind, the tracker can find a face in hair or an ear. The phone's own turning knows better.
+    if (looks > 15 && turned && Math.abs(wrap(turned.heading - zero)) > 70) face = null;
+    if (!face) { live = null; stillSince = 0; strayed = 0; return; }
+    const raw = headAngles(face.matrix), elevation = turned?.elevation ?? 0;
+    // The first look from the front, at eye level, is the middle that everything else is measured from.
+    if (!base && Math.abs(raw.yaw) < 14 && Math.abs(raw.pitch) < 25 && Math.abs(elevation) < 14) base = { yaw: raw.yaw, pitch: raw.pitch + elevation };
+    const a = { ...raw, yaw: raw.yaw - (base?.yaw ?? 0), pitch: raw.pitch - (base?.pitch ?? 0), time: at };
+    const speed = live ? Math.hypot(a.yaw - live.yaw, a.pitch - live.pitch) / Math.max(0.01, (at - live.time) / 1000) : 999;
+    if (speed > 20) stillSince = 0; else stillSince ||= at;
+    live = a;
+    seenAt = at;
+    if (!turned || !base || Math.abs(a.yaw) > 45) return;
+    const at0 = wrap(turned.heading - a.yaw);
+    if (zero === null) zero = at0;
+    const off = wrap(at0 - zero);
+    // The phone's turning and the face's turning should agree. If they don't, the head moved.
+    if (looks > 15 && Math.abs(off) > 13) {
+      strayed ||= at;
+      if (at - strayed > 6000) { zero = at0; strayed = 0; } // They sit differently now, or the sensor drifted. Carry on from here.
+      return;
+    }
+    strayed = 0;
+    looks += 1;
+    zero = wrap(zero + off * (looks < 15 ? 0.3 : 0.02));
+  }
+
+  function renew(at) {
+    if (renewing || !landmarker || at - renewedAt < 4000) return;
+    if (!landmarker.failed && !landmarker.broken() && !(at - seenAt > 5000 && Math.abs(view()?.yaw ?? 0) < 30)) return;
+    renewing = true;
+    restarts += 1;
+    tracker.again(landmarker).then((x) => { landmarker = x; }).catch(() => { pause("Face tracking stopped"); warn.textContent = "Close this app completely and open it again."; }).finally(() => { renewing = false; renewedAt = performance.now(); });
+  }
+
+  function loop() {
+    if (closed) return;
+    frame = requestAnimationFrame(loop);
+    const at = performance.now();
+    if (running && video.paused) video.play().catch(() => {});
+    let order_ = null;
+    if (landmarker && !renewing && !busyNow && video.readyState >= 2) {
+      track(at);
+      if (running) { renew(at); order_ = judge(at); }
+    }
+    if (order_) {
+      if (note && at < note.until) say.textContent = note.text;
+      else if (!busyNow) say.textContent = order_.text;
+      arrow.className = `arrow ${order_.arrow ?? ""}`;
+    } else if (!running) arrow.className = "arrow";
+    const green = at - tookAt < 450, step = current();
+    stage.classList.toggle("took", green);
+    drawOval(oval, video, LENSES[camera.lens ?? "wide"], step, green || (running && order_ && !order_.off && live), Math.abs(view()?.yaw ?? 0) > 38);
+    drawMap(map, steps, got, running ? step : null, view());
+    if (at - wrote > 500) {
+      wrote = at;
+      const v = view();
+      status.textContent = [`Version ${VERSION}`, camera.lens ? `${camera.lens} lens` : "no camera", `picture ${video.videoWidth}x${video.videoHeight}`, v ? `turn ${Math.round(v.yaw)}, tilt ${Math.round(v.pitch)}` : "no position", live ? `face ${Math.round(faceShare(live.distance, video.videoWidth, video.videoHeight) * 100)}%` : "no face", `next ${step?.id ?? "none"}`, `color ${camera.whiteBalanceLocked ? "locked" : "not locked"}`, `restarts ${restarts}`].join(" · ");
+    }
+  }
+
+  show(
+    h("h1", {}, "Head scan"),
+    setup,
+    stage, info, warn, main, now, skip,
+    clear,
+    h("button", { class: "wide", onclick: attempt(async () => { await outbox.empty(); await person(s.id); }) }, "Back"), status,
+  );
+  leave = () => {
+    closed = true;
+    running = false;
+    cancelAnimationFrame(frame);
+    removeEventListener("deviceorientation", onTurn);
+    removeEventListener("devicemotion", onMove);
+    document.removeEventListener("visibilitychange", onHide);
+    camera.close();
+    cue.close();
+    keepAwake(false);
+  };
+  refresh();
+  const lens = s.done.head.length ? s.done.lens : "telephoto"; // All photos of a scan come from one lens.
+  Promise.all([camera.open(video, false, lens), tracker.open().then((x) => { landmarker = x; })]).then(() => {
+    if (closed) return;
+    seenAt = performance.now();
+    main.disabled = false;
+    loop();
+    say.textContent = `Stand in front of them, ${LENSES[camera.lens].away} away. Face in the oval, then tap Start`;
+  }).catch((e) => { say.textContent = e.name === "NotAllowedError" ? "Camera access was refused. Reload the page and tap Allow." : camera.stream ? "Face tracking didn't load. Close this app completely and open it again." : e.message; });
+}
+
+async function startOver(s) {
+  await outbox.empty();
+  await api("DELETE", `people/${s.id}/photo/head/all`);
+  const fresh = await api("GET", `people/${s.id}`);
+  return s.self ? guided(fresh, "head") : around(fresh);
+}
+
+/** How a finished scan turned out. Only a good one can be sent. */
+function verdictScreen(s, { good, over, problems }) {
+  const again = h("button", { class: good ? "wide" : "go wide", onclick: attempt(async () => { if (!good || await ask("Delete this good scan and start over?", "Delete it")) await startOver(s); }) }, "Scan again from the start");
+  const fix = !good && !over && sameSitting(s.done.head) ? h("button", { class: "go wide", onclick: () => (s.self ? guided(s, "head") : around(s)) }, "Take the missing photos") : null;
+  if (fix) again.className = "wide";
+  menu(h("h1", {}, good ? "Good scan" : "Not good enough yet"),
+    good ? h("p", {}, `All ${s.done.head.length} photos passed: enough light, sharp, big enough, and the light stayed the same.`)
+      : [h("p", {}, "This scan would give a bad head, so it can't be sent:"), h("ul", {}, problems.map((x) => h("li", {}, x)))],
+    good ? (invite ? null : h("button", { class: "go wide", onclick: busy(() => faceScreen(s)) }, "Face file for Claude (one small file)")) : null,
+    good ? h("button", { class: invite ? "go wide" : "wide", onclick: () => (s.self ? guided(s, "expressions") : poses(s, "expressions", EXPRESSIONS)) }, "Next: expressions") : null,
+    fix, again, h("button", { class: "wide", onclick: () => person(s.id) }, "Back to the list"));
+}
+
+/** Half a scan from another time never fits the other half. */
+function restartScreen(s) {
+  menu(h("h1", {}, "Start over"),
+    h("p", {}, "A head scan has to be done in one go. After a break the light, the hair or the way they sit is different, and the photos no longer fit together."),
+    h("button", { class: "go wide", onclick: attempt(() => startOver(s)) }, `Delete ${s.done.head.length === 1 ? "the old photo" : `the ${s.done.head.length} old photos`} and start over`),
+    h("button", { class: "wide", onclick: () => person(s.id) }, "Back"));
+}
+
+function drawOval(canvas, video, lens, step, ok, wide) {
+  const w = canvas.clientWidth, hgt = canvas.clientHeight, ratio = Math.min(2, devicePixelRatio || 1);
+  if (canvas.width !== Math.round(w * ratio)) { canvas.width = Math.round(w * ratio); canvas.height = Math.round(hgt * ratio); }
+  const g = canvas.getContext("2d");
+  g.setTransform(ratio, 0, 0, ratio, 0, 0);
+  g.clearRect(0, 0, w, hgt);
+  if (!video.videoWidth) return;
+  const scale = Math.min(w / video.videoWidth, hgt / video.videoHeight) * Math.max(video.videoWidth, video.videoHeight);
+  const [least, most] = step?.pass === "close" ? lens.close : lens.size, tall = (least + most) / 2 * scale;
+  g.lineWidth = 3;
+  g.setLineDash([12, 9]);
+  g.strokeStyle = ok ? "#3df0a0" : "#ffb52e";
+  g.beginPath();
+  // From the side a head is as deep as it is tall.
+  g.ellipse(w / 2, hgt / 2, tall * (wide ? 0.56 : 0.37), tall * (wide ? 0.6 : 0.52), 0, 0, 2 * Math.PI);
+  g.stroke();
+}
+
+/** The photos seen from above. The person faces down, toward where the helper starts. */
+function drawMap(canvas, steps, got, next, here) {
+  const g = canvas.getContext("2d"), at = (yaw, r) => [150 - Math.sin(yaw * Math.PI / 180) * r, 150 + Math.cos(yaw * Math.PI / 180) * r];
+  const far = (x) => (x.pitch < -10 ? 62 : x.pitch > 10 ? 136 : 100);
+  g.clearRect(0, 0, 300, 300);
+  g.fillStyle = "#000b";
+  g.beginPath(); g.arc(150, 150, 150, 0, 7); g.fill();
+  g.fillStyle = "#f2f6ff";
+  g.beginPath(); g.ellipse(150, 150, 20, 25, 0, 0, 7); g.moveTo(143, 172); g.lineTo(150, 188); g.lineTo(157, 172); g.fill();
+  for (const x of steps.filter(inPassing)) {
+    const [px, py] = at(x.yaw, far(x)), target = next?.id === x.id;
+    g.fillStyle = got.has(x.id) ? "#3df0a0" : target ? "#ffb52e" : "#ffffff55";
+    g.beginPath(); g.arc(px, py, target ? 12 : 8, 0, 7); g.fill();
+  }
+  if (!here) return;
+  const [px, py] = at(here.yaw, far(here));
+  g.strokeStyle = "#3aa8ff";
+  g.lineWidth = 6;
+  g.beginPath(); g.arc(px, py, 15, 0, 7); g.stroke();
 }
 
 // ---------- scanning your own face ----------
 
 /** A 3D head shows each move, the tracker watches for it, and the photo takes itself. */
-function guided(s, section, carryOn = false) {
+function guided(s, section) {
   const faces = section === "expressions";
-  if (!faces && !carryOn && !samePlace(s.done.head, FACE_STEPS.length)) return resumeScreen(s);
-  const steps = faces ? EXPRESSIONS.map(([id, say]) => ({ id, say, yaw: 0, pitch: 0 })) : FACE_STEPS;
+  if (!faces && s.done.head.length) {
+    const verdict = headVerdict(s.done.head, true);
+    if (verdict.good) return verdictScreen(s, verdict);
+    if (verdict.over || !sameSitting(s.done.head)) return restartScreen(s);
+  }
+  const steps = faces ? EXPRESSIONS.map(([id, say]) => ({ id, say, yaw: 0, pitch: 0 })) : [...FACE_STEPS]; // Skip changes the order, so it needs its own list.
   const got = new Set(faces ? s.done.expressions.map((f) => f.pass) : s.done.head.filter((f) => f.pass === "turn").map((f) => steps[f.bin]?.id));
-  const retaken = new Set();
-  let biggest = Math.max(0, ...s.done[section].map((f) => area(f.image_size)));
-  const sharp = s.done[section].map((f) => f.sharpness);
+  const tries = new Map();
+  const good = s.done[section].filter((f) => f.check).map((f) => ({ ...f.check, iso: f.iso, ms: f.exposure_ms, ...steps[f.bin] }));
   let landmarker = null, running = false, closed = false, shooting = false, spoken = "", frame = 0;
   let live = null, last = null, lostAt = 0, base = null, rest = null, stillSince = 0, stepSince = 0, shown = { yaw: 0, pitch: 0 }, tookAt = -1e9, dark = false, checkedLight = 0, placed = false;
   let turnedAt = -1e9, seenAt = 0, timed = false, renewing = false, renewedAt = 0, renewals = 0, straight = true, wrote = 0, restarts = 0, lit = false, checking = false, small = 0, lastPrint = "", changedAt = 0;
@@ -830,44 +1264,49 @@ function guided(s, section, carryOn = false) {
   const stage = h("div", { class: "face" }, h("div", { class: "shape" }, model, arrow), say, h("div", { class: "mirrorbox" }, h("div", { class: "lens" }, video), ring));
   const info = h("p", { class: "dim" }), warn = h("p", { class: "bad" });
   const main = h("button", { class: "go wide", disabled: true, onclick: attempt(async () => (running ? stop() : lit ? begin() : checkLight())) }, "Start");
-  const anyway = h("button", { class: "wide", hidden: true, onclick: () => { lit = true; begin(); } }, "Start anyway");
   const skip = h("button", { class: "wide", hidden: true, onclick: () => { const c = current(); if (c) { steps.push(...steps.splice(steps.indexOf(c), 1)); next(); } } }, "Skip this one for now");
   const timer = h("button", { class: "wide", hidden: true, onclick: () => { timed = true; stepSince = performance.now(); } }, "Take this one on a timer");
   const status = h("p", { class: "dim status" });
+  const clear = h("button", {
+      class: "wide", hidden: true, onclick: attempt(async () => {
+        if (!await ask("Delete these photos and start over?", "Delete them")) return;
+        await outbox.empty();
+        await api("DELETE", `people/${s.id}/photo/${section}/all`);
+        guided(await api("GET", `people/${s.id}`), section);
+      }),
+  }, "Delete these photos and start over");
   const guide = guideHead(model);
   // The order can change with Skip, but a photo's number always means the same position.
   const numbers = new Map(steps.map((x, i) => [x.id, i]));
 
   const current = () => steps.find((x) => !got.has(x.id));
-  const refresh = () => { info.textContent = `${got.size} of ${steps.length} done`; };
+  const refresh = () => { info.textContent = `${got.size} of ${steps.length} done`; clear.hidden = !got.size; };
 
   /** Takes a test photo. The camera's own numbers say how much light there is, which the picture itself hides. */
   async function checkLight() {
     if (checking) return;
-    checking = main.disabled = anyway.hidden = true;
+    checking = main.disabled = true;
     cue.open();
     say.textContent = "Checking the light. Look at the phone";
     warn.textContent = "";
     try {
       let test = await store.readPhoto(await camera.shoot());
-      if (area(test.size) < biggest * 0.6 || area(test.size) < 6e6) {
+      if (area(test.size) < 6e6) {
         await camera.reopen();
         test = await store.readPhoto(await camera.shoot());
       }
       if (closed) return;
       // Every iPhone this runs on has a front camera of 7 megapixels or more.
-      const soft = area(test.size) < 6e6 && /iPhone/.test(navigator.userAgent), problem = soft ? "The camera only gives small photos" : lightProblem(test);
+      const soft = area(test.size) < 6e6, problem = soft ? "The camera only gives small photos" : lightProblem(test) ?? (!test.iso && tooDark(video) ? "Too dark for a sharp face" : null);
       if (!problem) { lit = true; return begin(); }
       say.textContent = problem;
-      warn.textContent = soft ? `${megapixels(test.size)} megapixels instead of about 12. Close every other app that uses the camera, turn off Low Power Mode, swipe this app away and open it again.` : `Face a window in daylight, or turn on every lamp in front of you. In dim light the phone smears the skin away. Light reading: ISO ${Math.round(test.iso)}, it should be ${GOOD_ISO} or less.`;
+      warn.textContent = soft ? `${megapixels(test.size)} megapixels instead of about 12. Close every other app that uses the camera, turn off Low Power Mode, swipe this app away and open it again.` : `Face a window in daylight, or turn on every lamp in front of you. In dim light the phone smears the skin away. Light reading: ISO ${Math.round(test.iso ?? 0)}, it has to be ${MAX_ISO} or less.`;
       main.textContent = "Check again";
-      anyway.hidden = false;
       cue.say(problem);
     } finally { checking = main.disabled = false; }
   }
 
   function begin() {
-    anyway.hidden = true;
     warn.textContent = "";
     cue.open();
     keepAwake(true);
@@ -897,13 +1336,44 @@ function guided(s, section, carryOn = false) {
     if (step.say !== spoken) { spoken = step.say; cue.say(step.say); }
   }
 
-  function finish() {
+  const finish = attempt(async () => {
     stop();
-    cue.finished();
-    say.textContent = "All done";
-    main.textContent = faces ? "Back to the list" : "Next: expressions";
-    main.onclick = null;
-    main.replaceWith(h("button", { class: "go wide", onclick: attempt(async () => { await outbox.empty(); const fresh = await api("GET", `people/${s.id}`); return faces ? person(s.id) : guided(fresh, "expressions"); }) }, main.textContent));
+    say.textContent = faces ? "All done" : "Checking the scan";
+    main.disabled = true;
+    await outbox.empty();
+    if (closed) return;
+    main.disabled = false;
+    if (current()) { say.textContent = "Paused"; return; } // A photo could not be stored after all.
+    const fresh = await api("GET", `people/${s.id}`), verdict = headVerdict(fresh.done.head, true);
+    if (faces || verdict.good) cue.finished();
+    if (closed) return;
+    if (!faces) return verdictScreen(fresh, verdict);
+    main.replaceWith(h("button", { class: "go wide", onclick: () => person(s.id) }, "Back to the list"));
+  });
+
+  /** A photo that isn't good enough is never kept. Says why and tries again, and after three tries offers to move on. */
+  async function reject(step, problem) {
+    const n = (tries.get(step.id) ?? 0) + 1;
+    tries.set(step.id, n);
+    stepSince = performance.now();
+    small = problem.kind === "small" ? small + 1 : 0;
+    cue.again();
+    toast(`${problem.text}, so it takes it again.`);
+    if (n === 1) cue.say(problem.text);
+    if (small >= 3) {
+      stop();
+      warn.textContent = "The camera now only gives small, soft photos. Close this app completely, open it again and continue here within a few minutes. Your photos are kept.";
+    } else if (small) await camera.reopen();
+    else if (n >= 4 && problem.kind === "face") {
+      stop();
+      warn.textContent = "The photos don't show your face clearly enough to use. Face the light, fit your face in the oval and take off anything that covers it, then tap Continue.";
+      tries.delete(step.id);
+    }
+    else if (n >= 3 && ["dark", "light"].includes(problem.kind)) {
+      stop();
+      lit = false;
+      warn.textContent = problem.kind === "dark" ? "There isn't enough light any more. Bring it back, then tap Continue." : "The light on your face is different from the first photo. Bring it back to how it was and tap Continue, or delete these photos and start over.";
+    }
   }
 
   async function shoot(step) {
@@ -912,46 +1382,26 @@ function guided(s, section, carryOn = false) {
     try {
       const blob = await camera.shoot();
       if (closed) return;
+      const check = await inspect(landmarker, blob, 0.25);
+      if (closed) return;
+      let problem = photoProblem(faces ? { ...step, pass: "hairline" } : step, check, { pixels: 900 }, faces ? [] : good);
+      if (!problem && camera.weak) problem = { kind: "small", text: "The camera didn't give a real photo" };
+      if (!problem && !check.iso && tooDark(video)) problem = { kind: "dark", text: "Too dark for a sharp face" };
+      const flag = problem && tolerated(step, problem, check, tries.get(step.id) ?? 0) ? problem.kind : null;
+      if (problem && !flag) return await reject(step, problem);
       cue.took();
       tookAt = performance.now();
       got.add(step.id);
+      good.push({ ...{ ...kept(check), flag }, iso: check.iso, ms: check.ms, ...step });
       outbox.add({
         path: `people/${s.id}/photo/${section}`, blob,
         info: {
-          pass: faces ? step.id : "turn", bin: faces ? null : numbers.get(step.id), timestamp_s: tookAt / 1000,
+          pass: faces ? step.id : "turn", bin: faces ? null : numbers.get(step.id), timestamp_s: tookAt / 1000, check: { ...kept(check), flag },
           head_pose: pose && { yaw_deg: pose.yaw, pitch_deg: pose.pitch, roll_deg: pose.roll, matrix: pose.matrix, exact: !!live && !step.profile },
         },
-        async done(r) {
-          if (area(r.size) < biggest * 0.6 && small < 3) { // The camera fell back to small pictures in the middle of the scan.
-            small += 1;
-            await api("DELETE", `people/${s.id}/photo/${section}/${r.id}`);
-            got.delete(step.id);
-            refresh();
-            if (closed) return;
-            if (small < 3) {
-              if (checking) return;
-              checking = true;
-              try { await camera.reopen(); } finally { checking = false; }
-            } else {
-              stop();
-              warn.textContent = "The camera now only gives small, soft photos. Close this app completely, open it again and continue here. Your photos are kept.";
-            }
-            return;
-          }
-          biggest = Math.max(biggest, area(r.size));
-          warn.textContent = r.size[0] * r.size[1] < 6e6 ? `This browser only gives ${megapixels(r.size)} megapixel photos, so fine skin detail will be limited. Keep going.` : "";
-          // One retake at most. A side view or dim light can look blurred every time, and must not hold up the scan.
-          if (!faces && !retaken.has(step.id) && isBlurred(r.sharpness, sharp)) {
-            retaken.add(step.id);
-            toast("That one was blurry, so it takes it once more.");
-            await api("DELETE", `people/${s.id}/photo/${section}/${r.id}`);
-            got.delete(step.id);
-            refresh();
-          } else sharp.push(r.sharpness);
-        },
-        failed() { got.delete(step.id); refresh(); },
+        failed() { got.delete(step.id); stop(); refresh(); },
       });
-    } catch (e) { toast(e.message); } finally { shooting = false; }
+    } catch (e) { if (!e.outdated) toast(e.message); } finally { shooting = false; }
     if (!closed && running) next();
   }
 
@@ -1015,7 +1465,7 @@ function guided(s, section, carryOn = false) {
     const now = performance.now(), step = current();
     let order = null;
     if (running && !checking && video.paused) video.play().catch(() => {});
-    if (running && !shooting && !checking && video.readyState >= 2) {
+    if (running && !shooting && !checking && !renewing && video.readyState >= 2) {
       let face = null;
       if (landmarker && !renewing) {
         try { face = tracker.look(landmarker, video, now); } catch { landmarker = null; stepSince = now; }
@@ -1074,18 +1524,11 @@ function guided(s, section, carryOn = false) {
 
   show(
     h("h1", {}, faces ? "Expressions" : "Face scan"),
-    stage, info, warn, main, anyway, timer, skip,
+    stage, info, warn, main, timer, skip,
     h("p", { class: "dim" }, faces
       ? "Copy the 3D head and hold it. The photo takes itself and you hear a chime."
       : "Turn the screen brightness all the way up: the white screen lights your face evenly. Stand the phone up at eye level, or hold it still, a bit more than a foot (35 cm) away. Move only your head and copy the 3D head. Each photo takes itself: you hear a chime and the circle flashes green. No glasses or hats, hair off your face, mouth closed."),
-    got.size ? h("button", {
-      class: "wide", onclick: attempt(async () => {
-        if (!await ask("Delete these photos and start over?", "Delete them")) return;
-        await outbox.empty();
-        await api("DELETE", `people/${s.id}/photo/${section}/all`);
-        guided(await api("GET", `people/${s.id}`), section);
-      }),
-    }, "Delete these photos and start over") : null,
+    clear,
     h("button", { class: "wide", onclick: attempt(async () => { await outbox.empty(); await person(s.id); }) }, "Back"),
     status,
   );
@@ -1094,27 +1537,11 @@ function guided(s, section, carryOn = false) {
   refresh();
   loop();
   Promise.all([camera.open(video, true), tracker.open().then((x) => { landmarker = x; }).catch(() => { toast("Face tracking doesn't work in this browser, so photos use a countdown."); })]).then(() => {
-    if (closed) return camera.close();
+    if (closed) return;
     main.disabled = false;
     if (current()) say.textContent = "Fit your face in the oval, then tap Start";
-    else finish();
+    else { say.textContent = "All done"; main.textContent = "Back to the list"; main.replaceWith(h("button", { class: "go wide", onclick: () => person(s.id) }, "Back to the list")); }
   }).catch((e) => { say.textContent = e.name === "NotAllowedError" ? "Camera access was refused. Reload the page and tap Allow." : e.message; });
-}
-
-/** Half a scan from another time rarely fits the other half. */
-function resumeScreen(s) {
-  const count = new Set(s.done.head.map((f) => f.bin)).size;
-  menu(h("h1", {}, "Start over?"),
-    h("p", {}, `You have ${count} of ${FACE_STEPS.length} photos from earlier. They only fit with new ones if everything is the same: the same place, the same light, the same hair and clothes.`),
-    h("p", {}, "If anything changed, start over. It takes about a minute, and a mixed scan gives a worse face."),
-    h("button", { class: "go wide", onclick: attempt(async () => {
-      if (!await ask(`Delete the ${count} earlier photos and start over?`, "Start over")) return;
-      await outbox.empty();
-      await api("DELETE", `people/${s.id}/photo/head/all`);
-      guided(await api("GET", `people/${s.id}`), "head");
-    }) }, "Start over"),
-    h("button", { class: "wide", onclick: () => guided(s, "head", true) }, "Everything is the same, carry on"),
-    h("button", { class: "wide", onclick: () => person(s.id) }, "Back"));
 }
 
 function drawRing(canvas, part, green, placed) {

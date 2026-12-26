@@ -1,5 +1,5 @@
 // Lets the page open without a connection. It only ever asks this same site for these files.
-const NAME = "epic-capture-e7728635bea5";
+const NAME = "epic-capture-fbd322a07021";
 const FILES = ["./", "invite.html", "invite.js", "app.js", "logic.js", "files.js", "guide.js", "guide-head.js", "tracker.js", "local.js", "script.js", "music.js", "menu-music.js", "recorder.js", "saira.woff2", "logo.webp", "logo-layers.webp", "style.css", "icon.png", "app.webmanifest"];
 
 // The face tracker is 18 MB, so it is saved the first time someone scans their own face instead of on the first visit.

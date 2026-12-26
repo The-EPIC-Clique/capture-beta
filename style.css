@@ -30,6 +30,9 @@ canvas.sign { width: 100%; height: 150px; background: #fff; border-radius: 4px; 
 .stage .cross { position: absolute; inset: 0; margin: auto; width: 56px; height: 56px; border: 2px solid #fffc; border-radius: 50%; pointer-events: none; }
 .stage .say { position: absolute; top: 10px; left: 10px; right: 10px; padding: 10px; background: #000b; border-radius: 4px; font-weight: 700; text-align: center; }
 .stage canvas { position: absolute; right: 10px; bottom: 10px; width: 130px; height: 130px; }
+.stage.tall { height: 62vh; } .stage canvas.oval { inset: 0; width: 100%; height: 100%; pointer-events: none; } .stage canvas.map { width: 116px; height: 116px; }
+.stage.took { box-shadow: 0 0 0 4px var(--good); }
+.stage .arrow { width: 52px; height: 52px; border-width: 10px 10px 0 0; } .stage .arrow.up { right: calc(50% - 26px); top: 24%; } .stage .arrow.down { right: calc(50% - 26px); bottom: 14%; }
 .stage.flash::after { content: ""; position: absolute; inset: 0; background: #fff8; }
 .line { font-size: 26px; font-weight: 600; line-height: 1.35; margin: 18px 0; min-height: 5em; }
 .meter { height: 10px; border-radius: 5px; background: var(--panel); overflow: hidden; } .meter i { display: block; height: 100%; width: 0; background: var(--good); }
