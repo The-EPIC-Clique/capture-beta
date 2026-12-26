@@ -1,7 +1,7 @@
 // Pure functions, tested with node. Nothing here touches the page.
 
 /** The phone version's number. web/server.py has the same one. */
-export const VERSION = "0.7.2";
+export const VERSION = "0.8.0";
 
 const RAD = Math.PI / 180;
 
@@ -219,31 +219,56 @@ export const AROUND_STEPS = [
   ...lap("close", 0, [40, 0, -40]),
   { id: "crown", pass: "crown", yaw: null, pitch: null }, { id: "hairline", pass: "hairline", yaw: 0, pitch: 0 }, { id: "end", pass: "end", yaw: 0, pitch: 0 },
 ];
+/**
+ * The ones a scan asks for. The full list above took ten minutes with a real person, so it only stays for the numbers in stored scans.
+ * Once around at eye level, then a sweep from above and one back from below.
+ */
+export const WALK_STEPS = ["level_0", "level_15", "level_30", "level_45", "level_60", "level_90", "back_120", "back_180", "back_-120", "level_-90", "level_-60", "level_-45", "level_-30", "level_-15",
+  "above_-50", "above_0", "above_50", "below_50", "below_0", "below_-50"].map((id) => AROUND_STEPS.find((x) => x.id === id));
 /** These can be taken whenever the camera passes by. The others need something else to happen first. */
 export const inPassing = (step) => ["level", "back", "above", "below"].includes(step.pass);
 
 /** How much of the picture's long side the face should fill, and the fewest pixels it may be tall. */
 export const LENSES = {
   telephoto: { size: [0.35, 0.52], close: [0.51, 0.66], pixels: 1250, away: "about an arm's length and a half (90 cm)" },
-  wide: { size: [0.28, 0.42], close: [0.39, 0.54], pixels: 1000, away: "about a foot (35 cm)" },
+  wide: { size: [0.28, 0.48], close: [0.39, 0.54], pixels: 1000, away: "about a foot (35 cm)" },
 };
 
 /** From the tracker's distance: how much of the picture's long side the face fills, whichever way it points. */
 export const faceShare = (distance, width, height) => 15.8 / distance * Math.min(width, height) / Math.max(width, height);
 
-export const atStep = (step, view) => (step.pass === "crown" ? view.elevation != null && view.elevation > 60
-  : Math.abs(wrap(step.yaw - view.yaw)) <= (step.pass === "back" ? 10 : step.pass === "close" || Math.abs(step.yaw) > 60 ? 9 : 6) && Math.abs(step.pitch - view.pitch) <= 9);
+/** How high or low the camera may be for a photo. From above and below, anywhere in a wide band will do. */
+const heights = (step) => (step.pass === "above" ? [-50, -16] : step.pass === "below" ? [11, 45] : [-12, 12]);
+const reach = (step) => (step.pass === "back" || step.pitch ? 15 : Math.abs(step.yaw) >= 60 ? 10 : 7);
 
-/** Where the helper should go. They face the person, so the person's right is their left. */
+export const atStep = (step, view) => { const [low, high] = heights(step); return Math.abs(wrap(step.yaw - view.yaw)) <= reach(step) && view.pitch >= low && view.pitch <= high; };
+
+/** Where the helper should go, one direction at a time: first the height, then around. They face the person, so the person's right is their left. */
 export function walkHint(step, view) {
-  if (step.pass === "crown") return { text: "Hold the phone above their head, pointing straight down", arrow: "up" };
-  const side = wrap(step.yaw - view.yaw), up = step.pitch - view.pitch;
-  if (Math.abs(side) > (step.pass === "back" ? 10 : 6)) {
-    const where = side > 0 ? "left" : "right";
-    return { text: `${Math.abs(side) < 25 ? "Small step" : "Walk"} to your ${where.toUpperCase()}`, arrow: where };
+  const side = wrap(step.yaw - view.yaw), [low, high] = heights(step);
+  if (view.pitch > high) return { text: step.pass === "above" ? "Raise the phone higher and point it down at their face" : "Raise the phone a little", arrow: "up" };
+  if (view.pitch < low) return { text: step.pass === "below" ? "Lower the phone to chest height and point it up at their face" : "Lower the phone a little", arrow: "down" };
+  if (Math.abs(side) <= reach(step)) return { text: "Hold still", arrow: null };
+  const where = side > 0 ? "left" : "right";
+  return { text: `${Math.abs(side) < 25 ? "Small step" : "Walk"} to your ${where.toUpperCase()}`, arrow: where };
+}
+
+/** Keeps one instruction on the screen long enough to follow. "Hold still" comes at once, anything else has to last a moment first. */
+export class Prompter {
+  constructor(least = 1200, settle = 400) { Object.assign(this, { least, settle }); this.clear(); }
+  clear() { this.shown = this.next = null; this.since = this.nextSince = 0; }
+  update(order, at) {
+    if (!this.shown || order.text === this.shown.text || order.text === "Hold still") {
+      if (order.text !== this.shown?.text) this.since = at;
+      this.shown = order;
+      this.next = null;
+      return order;
+    }
+    if (order.text !== this.next?.text) this.nextSince = at;
+    this.next = order;
+    if (at - this.since >= this.least && (at - this.nextSince >= this.settle || at - this.since >= 3 * this.least)) { this.shown = order; this.since = at; this.next = null; }
+    return this.shown;
   }
-  if (Math.abs(up) > 9) return up > 0 ? { text: "Lower the phone and tilt it up at their face", arrow: "down" } : { text: "Raise the phone and tilt it down at their face", arrow: "up" };
-  return { text: "Hold still", arrow: null };
 }
 
 /** What to fix in how the face sits in the picture. The face's place is in parts of the middle square. */
@@ -298,12 +323,14 @@ export function lightChanged(one, two, { color = 0.08, times = 1.7 } = {}) {
   return !!(a.light && b.light) && Math.max(a.light / b.light, b.light / a.light) > times;
 }
 
+/** Photos the helper takes from above or below the face. */
+const steep = (step) => step.pass === "above" || step.pass === "below";
 const inPicture = (step) => step.pass !== "back" && step.pass !== "crown";
 
 /** After a few tries, what a face can't help: some eyes always look half closed, and a side view has little to judge sharpness by. Never light or size. */
 export function tolerated(step, { kind }, check, tries) {
   if (tries < 2) return false;
-  if (kind === "blurry") return Math.abs(step.yaw ?? 180) > 45 && check.soft <= 0.6;
+  if (kind === "blurry") return (Math.abs(step.yaw ?? 180) > 45 || steep(step)) && check.soft <= 0.6;
   return ["eyes", "mouth"].includes(kind) || (kind === "face" && Math.abs(step.pitch) > 0);
 }
 
@@ -316,10 +343,12 @@ export function photoProblem(step, check, want, kept) {
   if (area(check.size) < 6e6) return { kind: "small", text: "The camera gave a small photo" };
   const dark = lightProblem(check);
   if (dark) return { kind: "dark", text: `${dark}. More light on the face` };
-  if (facing && !check.found) return { kind: "face", text: "The face wasn't in the photo" };
-  if (check.found && inPicture(step) && check.face_px < want.pixels) return { kind: "far", text: "The face was too small. Go closer" };
+  // From above or below the tracker often loses the face, misjudges its size and takes lowered eyes for closed ones.
+  const straight = !steep(step);
+  if (facing && straight && !check.found) return { kind: "face", text: "The face wasn't in the photo" };
+  if (check.found && inPicture(step) && check.face_px < want.pixels * (straight ? 1 : 0.8)) return { kind: "far", text: "The face was too small. Go closer" };
   if (check.found && facing) {
-    if (step.pass !== "hairline" && side <= 30) {
+    if (straight && step.pass !== "hairline" && side <= 30) {
       if (check.blink > 0.5) return { kind: "eyes", text: "The eyes were closed" };
       if (check.mouth > 0.25) return { kind: "mouth", text: "Mouth closed, relaxed face" };
     }
@@ -350,9 +379,10 @@ export function headVerdict(frames, self) {
   if (fronts.length > 1 && lightChanged({ ...fronts[0].check, iso: fronts[0].iso, ms: fronts[0].exposure_ms }, { ...fronts.at(-1).check, iso: fronts.at(-1).iso, ms: fronts.at(-1).exposure_ms })) problems.push("The light changed during the scan");
   const over = problems.length > 0; // Nothing taken later can repair these.
   const missing = (test, spare = 0) => Math.max(0, steps.filter((x, i) => test(x) && !has.has(i)).length - spare);
+  const needed = (pass, spare) => missing((x) => WALK_STEPS.includes(x) && x.pass === pass, spare);
   const lacks = self
     ? missing((x) => x.pitch === 0 && !x.profile) + missing((x) => x.pitch > 0, 1) + missing((x) => x.pitch < 0, 1)
-    : missing((x) => x.pass === "level") + missing((x) => x.pass === "end") + missing((x) => x.pass === "back", 1) + missing((x) => x.pass === "above", 1) + missing((x) => x.pass === "below", 1) + missing((x) => x.pass === "close", 1);
+    : needed("level") + needed("back", 1) + needed("above", 1) + needed("below", 1);
   if (lacks) problems.push(`${lacks} needed ${lacks === 1 ? "photo is" : "photos are"} missing`);
   return { good: !problems.length, over, problems };
 }

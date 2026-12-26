@@ -1,4 +1,4 @@
-import { AROUND_STEPS, Coverage, FACE_STEPS, LENSES, SITTING_MS, Steady, VERSION, aimProblem, area, atStep, cameraDirection, encodeWav, faceShare, framing, headAngles, headHint, headVerdict, inPassing, inPosition, isBlurred, lastTaken, lightProblem, lightReading, makesFace, parseHeight, photoProblem, sameSitting, softnessOf, takeProblem, tolerated, walkHint, wrap } from "./logic.js";
+import { AROUND_STEPS, Coverage, FACE_STEPS, LENSES, Prompter, SITTING_MS, Steady, VERSION, WALK_STEPS, aimProblem, area, atStep, cameraDirection, encodeWav, faceShare, framing, headAngles, headHint, headVerdict, inPassing, inPosition, isBlurred, lastTaken, lightProblem, lightReading, makesFace, parseHeight, photoProblem, sameSitting, softnessOf, takeProblem, tolerated, walkHint, wrap } from "./logic.js";
 import { guideHead } from "./guide.js";
 import { music } from "./music.js";
 import { tracker } from "./tracker.js";
@@ -343,7 +343,7 @@ const person = attempt(async (id) => {
   const row = (n, title, note, ok, go) => h("button", { class: `item module m${n}`, disabled: !ok, onclick: go },
     h("b", {}, `0${s.self ? Math.max(1, n - 2) : n}`), h("span", {}, title, h("small", {}, ok ? note : s.self ? "You left this off" : "They did not agree to this")), "›");
   const count = (k) => s.done[k].length, verdict = headVerdict(s.done.head, s.self);
-  const headNote = !count("head") ? (s.self ? "About a minute, front camera" : "About two minutes, back camera") : verdict.good ? "Good scan" : `Not good enough: ${verdict.problems.join(", ").toLowerCase()}`;
+  const headNote = !count("head") ? (s.self ? "About a minute, front camera" : "20 photos, back camera") : verdict.good ? "Good scan" : `Not good enough: ${verdict.problems.join(", ").toLowerCase()}`;
   menu(
     h("h1", {}, s.name),
     s.self ? null : row(1, "Body scan", `${count("body")} of about 72 photos`, yes.body_likeness, () => orbit(s, "body")),
@@ -467,7 +467,7 @@ async function saveScreen(s, claude = false) {
 // ---------- camera ----------
 
 const camera = {
-  stream: null, turn: 0, still: null, options: undefined, whiteBalanceLocked: false,
+  stream: null, turn: 0, still: null, options: undefined, whiteBalanceLocked: false, light: false,
 
   async open(video, front = false, lens = "wide") {
     this.close();
@@ -475,7 +475,7 @@ const camera = {
     // Leaving the screen or opening another camera in the meantime makes this one outdated. Then its picture is switched off again.
     const mine = this.turn;
     const want = async (extra) => {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { width: { ideal: 4032 }, height: { ideal: 3024 }, ...extra } });
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { width: { ideal: this.light ? 1920 : 4032 }, height: { ideal: this.light ? 1440 : 3024 }, ...extra } });
       if (mine !== this.turn) { stream.getTracks().forEach((t) => t.stop()); throw Object.assign(new Error("The camera was closed."), { outdated: true }); }
       this.stream?.getTracks().forEach((t) => t.stop());
       return this.stream = stream;
@@ -547,6 +547,8 @@ const camera = {
         // Safari can also never answer.
         const photo = await Promise.race([this.still.takePhoto(n < 2 ? this.options : undefined), new Promise((_, no) => setTimeout(() => no(new Error("No photo")), 5000))]);
         this.weak = false;
+        // Switching to full size for the photo can undo the color lock.
+        if (this.light && this.whiteBalanceLocked && this.stream?.getVideoTracks()[0]?.getSettings().whiteBalanceMode !== "manual") await this.lock();
         return photo;
       } catch { /* Try again. */ }
     }
@@ -868,18 +870,18 @@ const kept = (c) => ({ lens: c.lens, found: c.found, face_px: c.face_px, skin_mm
 
 /** The person sits still and a helper moves the back camera around them. Every photo takes itself and is looked at before it counts. */
 function around(s) {
-  const steps = AROUND_STEPS, numbers = new Map(steps.map((x, i) => [x.id, i])), order = [...steps];
-  const got = new Set(s.done.head.map((f) => steps[f.bin]?.id).filter(Boolean));
+  const steps = WALK_STEPS, numbers = new Map(AROUND_STEPS.map((x, i) => [x.id, i]));
+  const got = new Set(s.done.head.map((f) => AROUND_STEPS[f.bin]).filter((x) => steps.includes(x)).map((x) => x.id));
   if (s.done.head.length) {
     const verdict = headVerdict(s.done.head, false);
     if (verdict.good) return verdictScreen(s, verdict);
     if (verdict.over || !sameSitting(s.done.head)) return restartScreen(s);
   }
-  const good = s.done.head.filter((f) => f.check).map((f) => ({ ...f.check, iso: f.iso, ms: f.exposure_ms, ...steps[f.bin] }));
-  const skipped = new Set(), tries = new Map(), steady = new Steady(5, 0.8, 220);
+  const good = s.done.head.filter((f) => f.check).map((f) => ({ ...f.check, iso: f.iso, ms: f.exposure_ms, ...AROUND_STEPS[f.bin] }));
+  const skipped = new Set(), tries = new Map(), steady = new Steady(5, 0.8, 220), prompter = new Prompter();
   let landmarker = null, running = false, closed = false, busyNow = false, lit = false, frame = 0, turned = null, still = false, sensors = false, moved = 0;
   let live = null, face = null, zero = null, looks = 0, base = null, strayed = 0, stepSince = 0, seenAt = 0, spoken = "", tookAt = -1e9, note = null, wrote = 0, stillSince = 0, renewing = false, renewedAt = 0, restarts = 0;
-  let lastPhoto = lastTaken(s.done.head), lightFails = 0, smallFails = 0, waitUntil = 0, fellBack = false;
+  let lastPhoto = lastTaken(s.done.head), lightFails = 0, smallFails = 0, fellBack = false, ticked = 0, tracked = 0;
 
   const video = h("video", { muted: true, playsInline: true, autoplay: true });
   const oval = h("canvas", { class: "oval", "aria-hidden": "true" }), map = h("canvas", { class: "map", width: 300, height: 300, "aria-hidden": "true" });
@@ -894,10 +896,10 @@ function around(s) {
   const onHide = () => { if (document.hidden) { if (running) pause(); zero = turned = null; looks = strayed = 0; } };
   document.addEventListener("visibilitychange", onHide);
 
-  const setup = h("div", { class: "statement", hidden: got.size > 0 }, h("b", {}, "Set up: "), "they sit in a chair facing a big window in daylight, with room to walk all the way around. No direct sun. No glasses, hat or hood, neck bare. They look at one spot straight ahead, not at the phone, mouth closed, and hold still for about two minutes. You move, they don't.");
+  const setup = h("div", { class: "statement", hidden: got.size > 0 }, h("b", {}, "Set up: "), "they sit in a chair facing a big window in daylight, with room to walk all the way around. No direct sun. No glasses, hat or hood, neck bare. They look at one spot straight ahead, not at the phone, mouth closed, and hold still for a minute or two. You move, they don't. Charge the phone first and turn off screen recording, or it gets hot.");
 
   const clear = h("button", { class: "wide", hidden: true, onclick: attempt(async () => { if (await ask("Delete these photos and start over?", "Delete them")) await startOver(s); }) }, "Delete these photos and start over");
-  const current = () => order.find((x) => !got.has(x.id) && !skipped.has(x.id));
+  const current = () => steps.find((x) => !got.has(x.id) && !skipped.has(x.id));
   const refresh = () => { info.textContent = `${got.size} of ${steps.length} photos`; clear.hidden = !got.size || running; };
 
   const onTurn = (e) => { if (e.alpha == null) return; sensors = true; turned = cameraDirection(e.alpha, e.beta, e.gamma); };
@@ -951,9 +953,10 @@ function around(s) {
       // Back to the better lens, in case there is more light now.
       if (fellBack && !got.size) { await camera.open(video, false, "telephoto"); await new Promise((ok) => setTimeout(ok, 1200)); }
       for (;;) {
-        const measure = async () => ({ ...await store.readPhoto(await camera.shoot()), lens: camera.lens });
+        const measure = async () => { const from = performance.now(), blob = await camera.shoot(), took = performance.now() - from; return { ...await store.readPhoto(blob), took, lens: camera.lens }; };
         test = await measure();
-        if (area(test.size) < 6e6) { await camera.reopen(); test = await measure(); }
+        // The small live picture keeps the phone cool. Where it makes photos small or slow, the big one comes back.
+        if (area(test.size) < 6e6 || (camera.light && test.took > 2500)) { camera.light = false; await camera.reopen(); await new Promise((ok) => setTimeout(ok, 800)); test = await measure(); }
         if (closed) return false;
         if (camera.lens !== "telephoto" || (area(test.size) >= 6e6 && !lightProblem(test)) || got.size) break;
         await camera.open(video, false, "wide");
@@ -981,12 +984,10 @@ function around(s) {
     now.hidden = skip.hidden = true;
     refresh();
     if (!step) return finish();
-    const words = { level: "Walk around them slowly at eye level. Stop at each photo", back: "Keep going, around the back", above: "Now from above. Raise the phone and tilt it down", below: "Now from below. Lower the phone and tilt it up", close: "Now closer, for the skin", crown: "Now the top of the head. Hold the phone above it, pointing straight down", hairline: "Ask them to push their hair off the forehead and hold it", end: "Hair back to normal. One last photo from the front" }[step.pass];
-    if (step.pass !== spoken) {
-      spoken = step.pass;
-      cue.say(words);
-      waitUntil = ["hairline", "end"].includes(step.pass) ? stepSince + 5000 : 0; // Time for hands and hair.
-    }
+    prompter.clear();
+    const words = { level: "Walk around them slowly at eye level. Stop at each photo", back: "Keep going, around the back", above: "Now three from above. Raise the phone and point it down at their face", below: "Last three, from below. Lower the phone and point it up at their face" }[step.pass];
+    if (step.pass !== spoken) cue.say(words);
+    spoken = step.pass;
   }
 
   const finish = attempt(async () => {
@@ -1010,9 +1011,9 @@ function around(s) {
     if (n === 1 || n % 3 === 0) cue.say(problem.text);
     lightFails = problem.kind === "light" ? lightFails + 1 : 0;
     smallFails = problem.kind === "small" ? smallFails + 1 : 0;
-    if (problem.kind === "small" && smallFails < 3) await camera.reopen();
+    if (problem.kind === "small" && smallFails < 3) { camera.light = false; await camera.reopen(); }
     else if (problem.kind === "small") { pause("The camera only gives small photos"); warn.textContent = "Close this app completely, open it again and carry on within a few minutes. Your photos are kept."; }
-    if (lightFails >= 4) { pause("The light changed"); warn.textContent = "The light on the face is different from the first photo. Bring it back to how it was and tap Continue, or go back, delete these photos and start over."; lightFails = 0; }
+    if (lightFails >= 4) { pause("The light changed"); warn.textContent = "The light on the face is different from the first photo. Bring it back to how it was and tap Continue. Or tap Back and send what you have."; lightFails = 0; }
     if (problem.kind === "dark" && n >= 3) { lit = false; pause("Too dark now"); warn.textContent = "The light got weaker. Bring it back, then tap Continue."; }
     skip.hidden = n < 3;
   }
@@ -1028,9 +1029,9 @@ function around(s) {
       if (closed) return;
       let problem = photoProblem(step, check, { pixels: want.pixels }, good);
       // The tracker's angle in the photo itself: the phone may have moved on while the photo was taken.
-      if (!problem && check.pose && inPassing(step) && Math.abs(step.yaw) <= 45 && base && Math.abs(wrap(check.pose.yaw - base.yaw - step.yaw)) > 13) problem = { kind: "moved", text: "The phone moved" };
+      if (!problem && check.pose && step.pitch === 0 && Math.abs(step.yaw) <= 45 && base && Math.abs(wrap(check.pose.yaw - base.yaw - step.yaw)) > 13) problem = { kind: "moved", text: "The phone moved" };
       if (!problem && camera.weak) problem = { kind: "small", text: "The camera didn't give a real photo" };
-      if (!problem && byHand && step.pass !== "crown" && where && (sensors || live) && (Math.abs(wrap(step.yaw - where.yaw)) > 20 || Math.abs(step.pitch - where.pitch) > 20)) problem = { kind: "place", text: "That isn't the spot for this photo. Follow the arrow" };
+      if (!problem && byHand && where && (sensors || live) && (Math.abs(wrap(step.yaw - where.yaw)) > 30 || Math.abs(step.pitch - where.pitch) > 28)) problem = { kind: "place", text: "That isn't the spot for this photo. Follow the arrow" };
       const flag = problem && tolerated(step, problem, check, tries.get(step.id) ?? 0) ? problem.kind : null;
       if (problem && !flag) return await reject(step, problem);
       const angles = check.pose ? { yaw: check.pose.yaw - (base?.yaw ?? 0), pitch: check.pose.pitch - (base?.pitch ?? 0) } : where;
@@ -1052,44 +1053,43 @@ function around(s) {
     } catch (e) { if (!e.outdated) toast(e.message); } finally { busyNow = false; stillSince = 0; }
   }
 
-  /** Where the camera sees the head from. Near the front the tracker knows, further around the phone's own turning carries on from there. */
+  /**
+   * Where the camera sees the head from. The face tells where the front is. After that only the phone's own turning counts: from above
+   * and from the side the tracker is far off, and switching between the two made the instructions jump.
+   */
   function view() {
-    const sensed = turned && zero !== null ? { yaw: wrap(turned.heading - zero), pitch: -turned.elevation } : null;
-    if (live && Math.abs(live.yaw) < 50) return { yaw: live.yaw, pitch: live.pitch, elevation: turned?.elevation ?? null };
-    return sensed ? { ...sensed, elevation: turned.elevation } : live ? { yaw: live.yaw, pitch: live.pitch, elevation: null } : null;
+    if (turned && zero !== null && looks >= 8) return { yaw: wrap(turned.heading - zero), pitch: -turned.elevation };
+    return live ? { yaw: live.yaw, pitch: live.pitch } : turned && zero !== null ? { yaw: wrap(turned.heading - zero), pitch: -turned.elevation } : null;
   }
 
   /** Decides from the latest look whether to take a photo, and what to say. */
   function judge(at) {
-    const step = current(), waited = at - stepSince;
+    const step = current(), waited = at - stepSince, hold = { text: "Hold still", arrow: null };
     if (!step) return null;
-    if (at < waitUntil) return { text: `${step.pass === "hairline" ? "Hair off the forehead, please" : "Hair back to normal"}. Photo in ${Math.ceil((waitUntil - at) / 1000)}`, arrow: null };
-    const here = view(), want = LENSES[camera.lens], tracked = live && Math.abs(live.yaw) < 55;
-    now.hidden = waited < (sensors ? 12000 : 3000) || (Math.abs(step.yaw ?? 180) <= 45 && !live);
-    if (!sensors && at - moved > 4000 && waited > 4000 && Math.abs(step.yaw ?? 180) > 45) return { text: "This phone gives no motion data. Go there and tap Take this photo now", arrow: null };
-    if (step.pass !== "crown" && step.pass !== "back" && !base) return { text: "Start in front of them, at eye level, with their face in the oval", arrow: null };
+    const here = view(), want = LENSES[camera.lens], side = Math.abs(step.yaw);
+    now.hidden = waited < (sensors ? 6000 : 3000) || (side <= 45 && step.pitch === 0 && !live);
+    if (waited > 15000) skip.hidden = false;
+    if (!sensors && at - moved > 4000 && waited > 4000 && side > 45) return { text: "This phone gives no motion data. Go there and tap Take this photo now", arrow: null };
+    if (!base && step.pass !== "back") return { text: "Start in front of them, at eye level, with their face in the oval", arrow: null };
     if (!here) return { text: "Point the phone at their face from the front", arrow: null };
-    if (strayed && at - strayed > 700) return { text: "They moved their head. Ask them to look at their spot again", arrow: null };
-    const steadyNow = still || (!moved && stillSince && at - stillSince > 350);
-    if (step.pass !== "crown") {
-      if (!tracked && Math.abs(here.yaw) < 35 && Math.abs(here.pitch) < 35) return { text: "I can't see their face. Put it in the oval", arrow: null };
-      if (tracked) {
-        const problem = aimProblem(face, faceShare(live.distance, video.videoWidth, video.videoHeight), step.pass === "close" ? want.close : want.size);
-        if (problem) return { text: problem, arrow: null, off: true };
-      }
-    }
+    if (strayed && at - strayed > 1200) return { text: "They moved their head. Ask them to look at their spot again", arrow: null };
     // Any position still missing counts when passing by, not only the one being asked for.
-    const hit = atStep(step, here) ? step : inPassing(step) ? order.find((x) => inPassing(x) && !got.has(x.id) && atStep(x, here)) : null;
+    const hit = atStep(step, here) ? step : steps.find((x) => !got.has(x.id) && !skipped.has(x.id) && atStep(x, here));
     if (!hit) return walkHint(step, here);
-    if (steadyNow) { shoot(hit); return { text: "Hold still", arrow: null }; }
-    return { text: hit.pass === "back" || Math.abs(hit.yaw ?? 180) > 55 ? "Circle on their head, same distance. Hold still" : "Hold still", arrow: null };
+    if (hit.pitch === 0 && Math.abs(hit.yaw) <= 45) {
+      if (!live) return { text: "I can't see their face. Put it in the oval", arrow: null };
+      const problem = aimProblem(face, faceShare(live.distance, video.videoWidth, video.videoHeight), want.size);
+      if (problem) return { text: problem, arrow: null, off: true };
+    }
+    if (still || (!moved && stillSince && at - stillSince > 350)) shoot(hit);
+    return hold;
   }
 
   function track(at) {
     face = null;
+    // Further around there is nothing to track, only faces it imagines in hair or an ear. Not looking also keeps the phone cool.
+    if (looks >= 8 && turned && Math.abs(wrap(turned.heading - zero)) > 60) { live = null; strayed = stillSince = 0; seenAt = at; return; }
     try { face = tracker.look(landmarker, video, at); } catch { landmarker.failed = true; }
-    // From behind, the tracker can find a face in hair or an ear. The phone's own turning knows better.
-    if (looks > 15 && turned && Math.abs(wrap(turned.heading - zero)) > 70) face = null;
     if (!face) { live = null; stillSince = 0; strayed = 0; return; }
     const raw = headAngles(face.matrix), elevation = turned?.elevation ?? 0;
     // The first look from the front, at eye level, is the middle that everything else is measured from.
@@ -1099,19 +1099,19 @@ function around(s) {
     if (speed > 20) stillSince = 0; else stillSince ||= at;
     live = a;
     seenAt = at;
-    if (!turned || !base || Math.abs(a.yaw) > 45) return;
+    if (!turned || !base || Math.abs(a.yaw) > 45 || Math.abs(elevation) > 12) { strayed = 0; return; }
     const at0 = wrap(turned.heading - a.yaw);
     if (zero === null) zero = at0;
     const off = wrap(at0 - zero);
     // The phone's turning and the face's turning should agree. If they don't, the head moved.
-    if (looks > 15 && Math.abs(off) > 13) {
+    if (looks >= 8 && Math.abs(off) > 13) {
       strayed ||= at;
       if (at - strayed > 6000) { zero = at0; strayed = 0; } // They sit differently now, or the sensor drifted. Carry on from here.
       return;
     }
     strayed = 0;
     looks += 1;
-    zero = wrap(zero + off * (looks < 15 ? 0.3 : 0.02));
+    zero = wrap(zero + off * (looks < 8 ? 0.3 : 0.02));
   }
 
   function renew(at) {
@@ -1126,11 +1126,14 @@ function around(s) {
     if (closed) return;
     frame = requestAnimationFrame(loop);
     const at = performance.now();
+    // Ten times a second is enough for the screen, five for the tracker. Every frame of both made the phone overheat.
+    if (at - ticked < 95) return;
+    ticked = at;
     if (running && video.paused) video.play().catch(() => {});
     let order_ = null;
     if (landmarker && !renewing && !busyNow && video.readyState >= 2) {
-      track(at);
-      if (running) { renew(at); order_ = judge(at); }
+      if (at - tracked >= 190) { tracked = at; track(at); }
+      if (running) { renew(at); order_ = judge(at); if (order_) order_ = prompter.update(order_, at); }
     }
     if (order_) {
       if (note && at < note.until) say.textContent = note.text;
@@ -1144,7 +1147,7 @@ function around(s) {
     if (at - wrote > 500) {
       wrote = at;
       const v = view();
-      status.textContent = [`Version ${VERSION}`, camera.lens ? `${camera.lens} lens` : "no camera", `picture ${video.videoWidth}x${video.videoHeight}`, v ? `turn ${Math.round(v.yaw)}, tilt ${Math.round(v.pitch)}` : "no position", live ? `face ${Math.round(faceShare(live.distance, video.videoWidth, video.videoHeight) * 100)}%` : "no face", `next ${step?.id ?? "none"}`, `color ${camera.whiteBalanceLocked ? "locked" : "not locked"}`, `restarts ${restarts}`].join(" · ");
+      status.textContent = [`Version ${VERSION}`, camera.lens ? `${camera.lens} lens` : "no camera", `picture ${video.videoWidth}x${video.videoHeight}`, v ? `turn ${Math.round(v.yaw)}, tilt ${Math.round(v.pitch)}` : "no position", live ? `face ${Math.round(faceShare(live.distance, video.videoWidth, video.videoHeight) * 100)}%` : "no face", `next ${step?.id ?? "none"}`, `color ${camera.whiteBalanceLocked ? "locked" : "not locked"}`, `restarts ${restarts}`, camera.light ? "small stream" : "big stream"].join(" · ");
     }
   }
 
@@ -1163,10 +1166,12 @@ function around(s) {
     removeEventListener("devicemotion", onMove);
     document.removeEventListener("visibilitychange", onHide);
     camera.close();
+    camera.light = false;
     cue.close();
     keepAwake(false);
   };
   refresh();
+  camera.light = true;
   const lens = s.done.head.length ? s.done.lens : "telephoto"; // All photos of a scan come from one lens.
   Promise.all([camera.open(video, false, lens), tracker.open().then((x) => { landmarker = x; })]).then(() => {
     if (closed) return;
