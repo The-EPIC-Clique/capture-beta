@@ -155,7 +155,7 @@ const routes = {
         index.frames.push({
           id: name, pass: info.pass, timestamp_s: number(info.timestamp_s) ?? 0, image: `${section}/images/${name}.jpg`, image_size: size, intrinsics, intrinsics_source,
           camera_to_pose_space: null, upright_rotation_cw_deg: lens.upright, exposure_ms: lens.exposure ? lens.exposure * 1000 : null, iso: lens.iso, tracking: "none",
-          sharpness, heading_deg: number(info.heading_deg), elevation_deg: number(info.elevation_deg), taken_at: now(), bin: info.bin ?? null, head_pose: info.head_pose ?? null, check: info.check ?? null, depth: null, face: null,
+          sharpness, heading_deg: number(info.heading_deg), elevation_deg: number(info.elevation_deg), taken_at: now(), bin: info.bin ?? null, head_pose: info.head_pose ?? null, check: info.check ?? null, torch: info.torch === true, depth: null, face: null,
         });
         p.manifest.sections[section] = { index: `${section}/frames.json`, count: index.frames.length };
       }
@@ -294,7 +294,7 @@ export function facePhotos(frames) {
 
 /**
  * One file under `limit` bytes with only the face photos, small enough to attach in a chat. It is a bundle like any other.
- * Photos stay untouched when they fit. Otherwise the ones the likeness depends on, from the front and close up, keep all their
+ * Photos stay untouched when they fit. Otherwise the ones the likeness depends on, from the front, close up and straight from the side for the ears, keep all their
  * pixels and are compressed no more than needed. The others only give the shape, so they are saved at half the width and height.
  */
 export async function faceFile(id, limit, progress) {
@@ -309,7 +309,7 @@ export async function faceFile(id, limit, progress) {
   const signature = manifest.consent.signature_file, signed = signature ? await load(signature) : null;
   const room = limit - (signed?.byteLength ?? 0) - 60_000 - 2_000 * frames.length; // The lists and the consent.
   const self = manifest.capture_mode === "self", steps = self ? FACE_STEPS : AROUND_STEPS;
-  const main = frames.map((f) => { const x = steps[f.bin]; return !!x && (x.pass === "close" || x.id === "above_0" || (x.pitch === 0 && Math.abs(x.yaw) <= 45 && !["end", "hairline"].includes(x.pass))); });
+  const main = frames.map((f) => { const x = steps[f.bin]; return !!x && (x.pass === "close" || x.id === "above_0" || x.profile || (x.pitch === 0 && (Math.abs(x.yaw) <= 45 || Math.abs(x.yaw) === 90) && !["end", "hairline"].includes(x.pass))); });
   const of = (i, q) => (main[i] ? q : Math.min(0.85, q + 0.05)), size = (i) => (main[i] || !main.includes(true) ? 1 : 0.5);
   let photos = [], total = 0, quality = null;
   for (const f of frames) total += (await load(f.image)).byteLength;

@@ -1,7 +1,7 @@
 // Pure functions, tested with node. Nothing here touches the page.
 
 /** The phone version's number. web/server.py has the same one. */
-export const VERSION = "0.8.2";
+export const VERSION = "0.9.0";
 
 const RAD = Math.PI / 180;
 
@@ -133,6 +133,10 @@ export const FACE_STEPS = [
   ...turns(-20, [0, 25, 45, -25, -45], "Back to the middle, and lower your chin"),
 ].map((s) => ({ ...s, profile: Math.abs(s.yaw) === 85 }));
 
+/** The back of the head, after the selfie scan. The whole body turns on to the left, away from the phone, and the voice leads. Numbered after FACE_STEPS. */
+export const BACK_STEPS = [115, 140, 165, -170, -145, -120].map((yaw) => ({ id: `behind_${yaw}`, yaw, pitch: 0 }));
+export const isBehind = (frame) => frame.pass === "turn" && frame.bin >= FACE_STEPS.length;
+
 export const inPosition = (step, a) => Math.abs(a.yaw - step.yaw) <= 7 && Math.abs(a.pitch - step.pitch) <= 9;
 
 /** What to tell someone whose head is at these angles. The side is always their own. */
@@ -218,12 +222,15 @@ export const AROUND_STEPS = [
   ...lap("above", -25, [0, 25, 50, 75, -25, -50, -75]), ...lap("below", 20, [-75, -50, -25, 0, 25, 50, 75]),
   ...lap("close", 0, [40, 0, -40]),
   { id: "crown", pass: "crown", yaw: null, pitch: null }, { id: "hairline", pass: "hairline", yaw: 0, pitch: 0 }, { id: "end", pass: "end", yaw: 0, pitch: 0 },
+  // Added later, so the numbers above stay the same. Plain hair only fits together in small steps.
+  ...lap("back", 0, [110, 130, 170, -170, -130, -110]),
 ];
 /**
  * The ones a scan asks for. The full list above took ten minutes with a real person, so it only stays for the numbers in stored scans.
  * Once around at eye level, then a sweep from above and one back from below.
  */
-export const WALK_STEPS = ["level_0", "level_15", "level_30", "level_45", "level_60", "level_90", "back_120", "back_180", "back_-120", "level_-90", "level_-60", "level_-45", "level_-30", "level_-15",
+export const WALK_STEPS = ["level_0", "level_15", "level_30", "level_45", "level_60", "level_90",
+  "back_110", "back_130", "back_150", "back_170", "back_-170", "back_-150", "back_-130", "back_-110", "level_-90", "level_-60", "level_-45", "level_-30", "level_-15",
   "above_-50", "above_0", "above_50", "below_50", "below_0", "below_-50"].map((id) => AROUND_STEPS.find((x) => x.id === id));
 /** These can be taken whenever the camera passes by. The others need something else to happen first. */
 export const inPassing = (step) => ["level", "back", "above", "below"].includes(step.pass);
@@ -239,7 +246,7 @@ export const faceShare = (distance, width, height) => 15.8 / distance * Math.min
 
 /** How high or low the camera may be for a photo. From above and below, anywhere in a wide band will do. */
 const heights = (step) => (step.pass === "above" ? [-50, -16] : step.pass === "below" ? [11, 45] : [-12, 12]);
-const reach = (step) => (step.pass === "back" || step.pitch ? 15 : Math.abs(step.yaw) >= 60 ? 10 : 7);
+const reach = (step) => (step.pitch ? 15 : step.pass === "back" ? 8 : Math.abs(step.yaw) >= 60 ? 10 : 7);
 
 export const atStep = (step, view) => { const [low, high] = heights(step); return Math.abs(wrap(step.yaw - view.yaw)) <= reach(step) && view.pitch >= low && view.pitch <= high; };
 
@@ -251,6 +258,23 @@ export function walkHint(step, view) {
   if (Math.abs(side) <= reach(step)) return { text: "Hold still", arrow: null };
   const where = side > 0 ? "left" : "right";
   return { text: `${Math.abs(side) < 25 ? "Small step" : "Walk"} to your ${where.toUpperCase()}`, arrow: where };
+}
+
+/**
+ * Decides when an instruction on the screen is also said out loud: once it has stood for a moment, when nothing else is being said,
+ * and again after a while if it still isn't done.
+ */
+export class Speaker {
+  constructor(settle = 600, again = 8000) { Object.assign(this, { settle, again, text: null, since: 0, said: null, saidAt: 0 }); }
+  /** What to say now, or null. */
+  next(shown, at, busy) {
+    const text = shown?.replace(/[.,] Photo in \d+$/, "") ?? null;
+    if (text !== this.text) { this.text = text; this.since = at; }
+    if (!text || busy || at - this.since < this.settle || (text === this.said && at - this.saidAt < this.again)) return null;
+    this.said = text;
+    this.saidAt = at;
+    return text;
+  }
 }
 
 /** Keeps one instruction on the screen long enough to follow. "Hold still" comes at once, anything else has to last a moment first. */
@@ -368,7 +392,7 @@ export function headVerdict(frames, self) {
   if (!frames.length) return { good: false, over: false, problems: ["No photos yet"] };
   const problems = [], steps = self ? FACE_STEPS : AROUND_STEPS, has = new Set(frames.map((f) => f.bin));
   const count = (test) => frames.filter(test).length;
-  const small = count((f) => area(f.image_size) < 6e6), dark = count((f) => lightProblem({ iso: f.iso, ms: f.exposure_ms, lens: f.check?.lens }));
+  const small = count((f) => !isBehind(f) && area(f.image_size) < 6e6), dark = count((f) => !isBehind(f) && lightProblem({ iso: f.iso, ms: f.exposure_ms, lens: f.check?.lens }));
   const times = frames.map((f) => Date.parse(f.taken_at) || 0).sort((a, b) => a - b), gap = Math.max(0, ...times.slice(1).map((t, i) => t - times[i]));
   if (frames.some((f) => !f.check)) problems.push("It comes from an older version of this app, which did not check photos");
   else if (frames.some((f) => !f.check.found && steps[f.bin]?.pitch === 0 && Math.abs(steps[f.bin].yaw) <= 30)) problems.push("Not every photo from the front shows the face");
@@ -382,7 +406,7 @@ export function headVerdict(frames, self) {
   const needed = (pass, spare) => missing((x) => WALK_STEPS.includes(x) && x.pass === pass, spare);
   const lacks = self
     ? missing((x) => x.pitch === 0 && !x.profile) + missing((x) => x.pitch > 0, 1) + missing((x) => x.pitch < 0, 1)
-    : needed("level") + needed("back", 1) + needed("above", 1) + needed("below", 1);
+    : needed("level") + needed("back", 3) + needed("above", 1) + needed("below", 1);
   if (lacks) problems.push(`${lacks} needed ${lacks === 1 ? "photo is" : "photos are"} missing`);
   return { good: !problems.length, over, problems };
 }
