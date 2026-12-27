@@ -1,4 +1,4 @@
-import { AROUND_STEPS, BACK_STEPS, Coverage, FACE_STEPS, LENSES, Prompter, SITTING_MS, Speaker, Steady, VERSION, WALK_STEPS, aimProblem, area, atStep, cameraDirection, encodeWav, faceShare, framing, headAngles, headHint, headVerdict, inPassing, inPosition, isBehind, isBlurred, lastTaken, lightProblem, lightReading, makesFace, parseHeight, photoProblem, sameSitting, softnessOf, takeProblem, tolerated, walkHint, wrap } from "./logic.js";
+import { AROUND_STEPS, BACK_STEPS, Coverage, FACE_POSES, FACE_STEPS, LENSES, POSE_STEPS, Prompter, SITTING_MS, Speaker, Steady, VERSION, WALK_STEPS, aimProblem, area, atPose, atStep, cameraDirection, encodeWav, faceShare, framing, headAngles, headHint, headVerdict, inPassing, inPosition, isBehind, isBlurred, lastTaken, lightProblem, lightReading, parseHeight, photoProblem, posePhotos, poseStrength, sameSitting, softnessOf, takeProblem, tolerated, walkHint, wrap } from "./logic.js";
 import { guideHead } from "./guide.js";
 import { music } from "./music.js";
 import { tracker } from "./tracker.js";
@@ -8,12 +8,7 @@ const CONSENT_TEXT = "I agree to be scanned and recorded by the person named as 
 
 const SELF_CONSENT_TEXT = "I agree to scan and record myself and to send the files to the person or group named below, for characters in the games described below. I chose which parts I agree to: my face, recordings of my voice, and an AI voice made from those recordings. Nothing I left off may be used. I can change my mind later by telling them, and they will then delete my files and stop making anything new from them. My files must not be sold, posted publicly, or used to make me appear to say or do something outside those games without asking me again.";
 
-const EXPRESSIONS = [
-  ["neutral", "Relaxed face, mouth closed"], ["smile", "Big smile with teeth"], ["jaw_open", "Mouth wide open"],
-  ["brows_up", "Eyebrows raised"], ["brows_down", "Hard frown with the eyebrows"], ["eyes_closed", "Eyes gently closed"],
-  ["pucker", "Lips puckered like a kiss"], ["cheeks_puffed", "Cheeks puffed out"], ["sneer", "Nose wrinkled"],
-  ["teeth", "Teeth together, all showing"],
-];
+const EXPRESSIONS = FACE_POSES.map((x) => [x.pose, x.say]); // For the version with a PC, which has no automatic photos.
 const PORTRAITS = [
   ["front", "Whole body, facing you"], ["left", "Whole body, their left side toward you"], ["back", "Whole body, from behind"],
   ["right", "Whole body, their right side toward you"], ["front_left", "Whole body, between front and their left"],
@@ -219,14 +214,17 @@ const home = attempt(async () => {
 
 /** What an invited person sees. */
 function welcome(people) {
-  const mine = people.filter((p) => p.self);
+  const mine = people.filter((p) => p.self), faces = invite.only === "faces";
+  const go = (p) => (faces && p.scopes.face_likeness ? attempt(async () => expressions(await api("GET", `people/${p.id}`)))() : person(p.id));
   menu(
     h("header", { class: "brand" }, logo(), h("h1", {}, "3D Capture Studio"), h("p", {}, "Body / Face / Voice")),
-    h("p", {}, h("b", {}, invite.by), " asked you to scan yourself for: ", h("b", {}, invite.use)),
-    h("p", {}, "You scan your face with the front camera and read some lines out loud. You choose which of those you do. Nothing is uploaded: at the end you send the file yourself."),
-    h("div", { class: "statement" }, h("b", {}, "Before you start: "), "use Safari, not a private tab or a page inside another app. Sit facing a window in a quiet room. Take off glasses and hats. Try to finish and send it today, because the phone can clear unsent scans after about a week."),
-    mine.map((p) => h("button", { class: "item", onclick: () => person(p.id) }, h("span", {}, p.name, h("small", {}, p.finished ? "Sent" : "Not sent yet, tap to continue")), "›")),
-    h("button", { class: "go wide", onclick: selfConsentScreen }, mine.length ? "Start another scan" : "Start"),
+    h("p", {}, h("b", {}, invite.by), faces ? " asked you for nine quick faces, so your character can move like you, for: " : " asked you to scan yourself for: ", h("b", {}, invite.use)),
+    faces ? h("p", {}, "You copy a smile, a frown and so on in front of the front camera. It takes about 2 minutes and the photos take themselves. No new face scan. Nothing is uploaded: at the end you send the file yourself.")
+      : h("p", {}, "You scan your face with the front camera and read some lines out loud. You choose which of those you do. Nothing is uploaded: at the end you send the file yourself."),
+    h("div", { class: "statement" }, h("b", {}, "Before you start: "), `use Safari, not a private tab or a page inside another app. ${faces ? "Sit facing a window. Take off glasses and hats." : "Sit facing a window in a quiet room. Take off glasses and hats."} Try to finish and send it today, because the phone can clear unsent scans after about a week.`),
+    faces && mine.length ? h("h2", {}, "Tap your name") : null,
+    mine.map((p) => h("button", { class: "item", onclick: () => go(p) }, h("span", {}, p.name, h("small", {}, faces ? "Make the faces" : p.finished ? "Sent" : "Not sent yet, tap to continue")), "›")),
+    h("button", { class: faces && mine.length ? "wide" : "go wide", onclick: selfConsentScreen }, faces && mine.length ? "I'm not in this list" : mine.length ? "Start another scan" : "Start"),
     h("button", { class: "wide quiet", onclick: () => { invite = null; localStorage.removeItem("epic-invite"); home(); } }, "Not here for this invite? Open the full app"),
   );
 }
@@ -235,15 +233,15 @@ function inviteScreen() {
   const input = (label, value) => { const i = h("input", { type: "text", autocomplete: "off", maxLength: 200, value }); return [i, h("label", { class: "field" }, h("span", {}, label), i)]; };
   const [by, byF] = input("Your name or group, as they know it", localStorage.getItem("epic-by") ?? "");
   const [use, useF] = input("What the scan is for (which games)", localStorage.getItem("epic-use") ?? "");
-  const share = attempt(async () => {
+  const share = (only) => attempt(async () => {
     const who = by.value.trim(), what = use.value.trim();
     if (!who || !what) throw new Error("Fill in both, so they know what they are agreeing to.");
     localStorage.setItem("epic-by", who);
     localStorage.setItem("epic-use", what);
     const lock = document.querySelector('meta[name="epic-lock"]')?.content ?? "";
-    const url = `${new URL("./invite.html", location.href)}#${new URLSearchParams({ by: who, for: what, k: lock })}`;
+    const url = `${new URL("./invite.html", location.href)}#${new URLSearchParams({ by: who, for: what, k: lock, ...(only ? { only } : {}) })}`;
     if (navigator.share) {
-      try { await navigator.share({ title: "3D Capture Studio", text: `${who} invited you to scan yourself for ${what}. Open this in Safari:`, url }); } catch (e) { if (e.name !== "AbortError") throw e; }
+      try { await navigator.share({ title: "3D Capture Studio", text: `${who} ${only ? "needs nine quick faces from you" : "invited you to scan yourself"} for ${what}. Open this in Safari:`, url }); } catch (e) { if (e.name !== "AbortError") throw e; }
     } else {
       await navigator.clipboard.writeText(url);
       toast("Link copied.");
@@ -251,7 +249,9 @@ function inviteScreen() {
   });
   menu(h("h1", {}, "Invite someone"),
     h("p", {}, "They open the link on their own phone, read and sign the consent themselves, scan their face, record their voice, and send you the file. They don't need the access code."),
-    byF, useF, h("button", { class: "go wide", onclick: share }, "Share invite link"),
+    byF, useF, h("button", { class: "go wide", onclick: share() }, "Share invite link"),
+    h("button", { class: "wide", onclick: share("faces") }, "Share a link for only the expressions"),
+    h("p", { class: "dim" }, "Only the expressions: nine quick faces, about 2 minutes. For someone who already sent a face scan."),
     h("p", { class: "dim" }, "Adults only. Anyone under 18 has to be scanned in person with a parent there. A body scan also needs a second person, so do that one together."),
     h("button", { class: "wide", onclick: home }, "Back"));
 }
@@ -277,6 +277,7 @@ function consent(self) {
   const [clothes, clothesF] = field("What they are wearing");
   const [use, useF] = field("What this is for (which games)", self && invite ? { value: invite.use, readOnly: true } : {});
   const [body, bodyC] = check("Scan my body");
+  const only = self && invite?.only === "faces";
   const [face, faceC] = check("Scan my face");
   const [voice, voiceC] = check("Record my voice");
   const [ai, aiC] = check("Make an AI voice from my recordings");
@@ -318,6 +319,7 @@ function consent(self) {
       statement_version: self ? `self-${CONSENT_VERSION}` : CONSENT_VERSION, statement_text: self ? SELF_CONSENT_TEXT : CONSENT_TEXT, device: /iPhone/.test(navigator.userAgent) ? "iPhone" : "browser",
       os_version: navigator.userAgent.match(/Version\/([\d.]+)/)?.[1] ?? "", signature_png: pad.toDataURL("image/png").split(",")[1],
     }));
+    if (only && face.checked) return expressions(await api("GET", `people/${made.id}`));
     await person(made.id);
   });
 
@@ -327,7 +329,7 @@ function consent(self) {
         h("h2", {}, "What you agree to"), h("p", { class: "statement" }, SELF_CONSENT_TEXT), creatorF, useF, h("h2", {}, "You choose")]
       : [h("h1", {}, "New person"), h("h2", {}, "You fill this in"), nameF, heightF, clothesF, useF,
         h("h2", {}, "Now hand the phone to them"), h("p", { class: "statement" }, CONSENT_TEXT), bodyC]),
-    faceC, voiceC, aiC, fullF, adultC, guardianF, signLabel, pad,
+    faceC, ...(only ? [] : [voiceC, aiC]), fullF, adultC, guardianF, signLabel, pad,
     h("div", { class: "row" }, h("button", { class: "wide", onclick: wipe }, "Clear signature")),
     h("button", { class: "go wide", onclick: save }, "Agree and start"),
     h("button", { class: "wide", onclick: home }, "Cancel"),
@@ -342,7 +344,7 @@ const person = attempt(async (id) => {
   const portraits = PORTRAITS.filter(([p]) => (p.startsWith("face_") ? yes.face_likeness : yes.body_likeness && (yes.face_likeness || p === "back")));
   const row = (n, title, note, ok, go) => h("button", { class: `item module m${n}`, disabled: !ok, onclick: go },
     h("b", {}, `0${s.self ? Math.max(1, n - 2) : n}`), h("span", {}, title, h("small", {}, ok ? note : s.self ? "You left this off" : "They did not agree to this")), "›");
-  const count = (k) => s.done[k].length, verdict = headVerdict(s.done.head, s.self);
+  const count = (k) => s.done[k].length, verdict = headVerdict(s.done.head, s.self), faces = posePhotos(s.done.expressions).length;
   const headNote = !count("head") ? (s.self ? "About a minute, front camera" : `${WALK_STEPS.length} photos, back camera`) : verdict.good ? "Good scan" : `Not good enough: ${verdict.problems.join(", ").toLowerCase()}`;
   menu(
     h("h1", {}, s.name),
@@ -350,7 +352,7 @@ const person = attempt(async (id) => {
     s.self ? row(2, "Face scan", headNote, yes.face_likeness, () => guided(s, "head"))
       : row(2, "Head scan", PHONE ? headNote : `${count("head")} of about 45 photos`, yes.face_likeness, () => (PHONE ? around(s) : orbit(s, "head"))),
     s.self ? null : row(3, "Portraits", `${count("portraits")} of ${portraits.length} photos`, portraits.length > 0, () => poses(s, "portraits", portraits)),
-    row(4, "Expressions", `${new Set(s.done.expressions.map((f) => f.pass)).size} of ${EXPRESSIONS.length} faces`, yes.face_likeness, () => (s.self ? guided(s, "expressions") : poses(s, "expressions", EXPRESSIONS))),
+    row(4, "Expressions", PHONE ? (faces ? `${faces} of ${POSE_STEPS.length} photos` : "2 minutes, front camera. Works without a face scan") : `${new Set(s.done.expressions.map((f) => f.pass)).size} of ${EXPRESSIONS.length} faces`, yes.face_likeness, () => (PHONE ? expressions(s) : poses(s, "expressions", EXPRESSIONS))),
     row(5, "Voice script", `${Object.keys(s.voice.takes).length} of ${script.lines.length} lines`, yes.voice_recording, () => voiceScreen(s)),
     PHONE ? saveButtons(s) : h("button", {
       class: "go wide", onclick: busy(async () => {
@@ -385,28 +387,33 @@ function saveButtons(s) {
   const parts = () => h("button", { class: "wide", onclick: busy(() => saveScreen(s, true)) }, "Everything for Claude, in several files");
   // Someone who was invited sends the scan to a person, not to Claude.
   const some = s.done.head.length > 0, good = headVerdict(s.done.head, s.self).good, claude = some && good && !invite;
+  const poses = posePhotos(s.done.expressions).length ? expressionsButton(s, !some) : null;
   const others = () => menu(h("h1", {}, "Other ways to save"),
     h("p", {}, "These have everything: all photos, expressions and voice at full quality. A big scan comes out as several files."),
     some && !good ? h("p", { class: "bad" }, "The head scan in it did not pass every check. The file says which.") : null,
     claude || (some && !good) ? whole() : null, parts(), h("button", { class: "wide", onclick: () => person(s.id) }, "Back"));
   // A scan that didn't pass can go too. The file says what is wrong with it.
-  if (some && !good) return [h("p", { class: "bad" }, "The head scan didn't pass every check. You can still send it as it is."), invite ? whole(true) : anyway(s), h("button", { class: "wide", onclick: others }, "Other ways to save")];
-  return [claude ? face(true) : whole(true), !claude && some ? face() : null, h("button", { class: "wide", onclick: others }, "Other ways to save")];
+  if (some && !good) return [h("p", { class: "bad" }, "The head scan didn't pass every check. You can still send it as it is."), invite ? whole(true) : anyway(s), poses, h("button", { class: "wide", onclick: others }, "Other ways to save")];
+  return [poses && !some ? poses : claude ? face(true) : whole(true), some ? poses : poses ? whole(false) : null, !claude && some ? face() : null, h("button", { class: "wide", onclick: others }, "Other ways to save")];
 }
 
 /** The same small file for a scan that didn't pass. Its verdict goes along in it. */
 const anyway = (s) => h("button", { class: "go wide", onclick: busy(() => faceScreen(s)) }, "Send it anyway (one small file)");
 
-/** One small file with only the face photos, to attach in a chat. */
-async function faceScreen(s) {
-  const status = h("p", { role: "status" }, "Packing the face photos. This can take a minute, keep this page open."), bar = h("progress", { max: 1 }), actions = h("div", {});
+const expressionsButton = (s, main) => h("button", { class: main ? "go wide" : "wide", onclick: busy(() => faceScreen(s, "expressions")) },
+  invite ? `Send only the expressions to ${s.creator}` : "Expressions file for Claude (one small file)");
+
+/** One small file with only the face photos or only the expressions, to send in a chat. */
+async function faceScreen(s, section = "head") {
+  const faces = section === "expressions";
+  const status = h("p", { role: "status" }, `Packing the ${faces ? "expressions" : "face photos"}. This can take a minute, keep this page open.`), bar = h("progress", { max: 1 }), actions = h("div", {});
   let url, open = true;
-  menu(h("h1", {}, "Face file"), status, bar, actions,
-    h("p", { class: "dim" }, "Only the face photos and your signed consent are in it, no voice. The whole scan stays here at full quality. Share the file only with people who should have it."),
+  menu(h("h1", {}, faces ? "Expressions file" : "Face file"), status, bar, actions,
+    h("p", { class: "dim" }, `Only the ${faces ? "expression" : "face"} photos and the signed consent are in it, no voice. The whole scan stays here at full quality. Share the file only with people who should have it.`),
     h("button", { class: "wide", onclick: () => person(s.id) }, "Back"));
   leave = () => { open = false; if (url) URL.revokeObjectURL(url); };
   let made;
-  try { made = await store.faceFile(s.id, 28.5e6, (f) => { bar.value = f; }); } catch (e) { bar.hidden = true; status.textContent = e.message; return; }
+  try { made = await store.faceFile(s.id, 28.5e6, (f) => { bar.value = f; }, section); } catch (e) { bar.hidden = true; status.textContent = e.message; return; }
   if (!open) return;
   bar.hidden = true;
   url = URL.createObjectURL(made.blob);
@@ -635,6 +642,9 @@ const cue = {
     Object.assign(u, { voice, lang: voice.lang });
     speechSynthesis.speak(u);
   },
+
+  /** Says this now, and `follow` doesn't say it again. */
+  order(text) { const at = performance.now(); Object.assign(this.speaker ??= new Speaker(), { text, said: text, since: at, saidAt: at }); return this.say(text); },
 
   /** Called with what the screen says, many times a second. */
   follow(text) { const line = (this.speaker ??= new Speaker()).next(text, performance.now(), this.talking); if (line) this.say(line); },
@@ -887,11 +897,12 @@ function poses(s, section, list) {
 const looking = document.createElement("canvas");
 
 /** Measures a finished photo: the face's size, how sharp it is, the eyes and mouth, and the light on the skin. */
-async function inspect(landmarker, blob, near) {
+async function inspect(landmarker, blob, near, looks = 1) {
   const settings = await store.readPhoto(blob), lens = camera.front ? "front" : camera.lens, picture = await createImageBitmap(blob);
   try {
     let face = null;
-    if (landmarker) face = tracker.look(landmarker, picture, performance.now(), true);
+    // The tracker eases from one picture to the next. Where the exact points matter it needs a few looks to arrive.
+    for (let n = 0; landmarker && n < looks; n += 1) face = tracker.look(landmarker, picture, performance.now(), true);
     const pose = face && headAngles(face.matrix), side = Math.min(picture.width, picture.height), long = Math.max(picture.width, picture.height);
     const pixels = (pose ? faceShare(pose.distance, picture.width, picture.height) : near ?? 0.35) * long;
     // Sharpness is judged on the face alone and always at the same scale. The background is allowed to be soft.
@@ -902,7 +913,9 @@ async function inspect(landmarker, blob, near) {
     g.drawImage(picture, x, y, cut, cut, 0, 0, size, size);
     const soft = softnessOf(g.getImageData(0, 0, size, size).data, size), shape = face?.shapes ?? {};
     return {
-      ...settings, lens, found: !!face, pose, face_px: Math.round(pixels), skin: face?.skin ?? null, soft: Math.round(soft * 1000) / 1000,
+      ...settings, lens, found: !!face, pose, shapes: face?.shapes ?? null, matrix: face?.matrix ?? null,
+      // In pixels of the upright photo. The tracker only looks at the middle square.
+      points: face?.points.map((p) => [(picture.width - side) / 2 + p.x * side, (picture.height - side) / 2 + p.y * side, p.z * side].map((v) => Math.round(v * 10) / 10)) ?? null, shown: [picture.width, picture.height], face_px: Math.round(pixels), skin: face?.skin ?? null, soft: Math.round(soft * 1000) / 1000,
       blink: Math.min(shape.eyeBlinkLeft ?? 0, shape.eyeBlinkRight ?? 0), mouth: Math.max(shape.jawOpen ?? 0, ((shape.mouthSmileLeft ?? 0) + (shape.mouthSmileRight ?? 0)) / 2 - 0.25),
     };
   } finally { picture.close(); }
@@ -1259,8 +1272,27 @@ function verdictScreen(s, { good, over, problems }) {
       : [h("p", {}, "The photos are saved. This is what's wrong with them:"), h("ul", {}, problems.map((x) => h("li", {}, x)))],
     back,
     good ? (invite ? null : h("button", { class: "go wide", onclick: busy(() => faceScreen(s)) }, "Face file for Claude (one small file)")) : invite ? null : anyway(s),
-    good ? h("button", { class: invite ? "go wide" : "wide", onclick: () => (s.self ? guided(s, "expressions") : poses(s, "expressions", EXPRESSIONS)) }, "Next: expressions") : null,
+    good ? h("button", { class: invite ? "go wide" : "wide", onclick: () => expressions(s) }, "Next: expressions (2 minutes)") : null,
     fix, again, h("button", { class: "wide", onclick: () => person(s.id) }, "Back to the list"));
+}
+
+/** Nine quick faces, with or without a face scan. The person looks at the front camera, also when somebody else did their head scan. */
+function expressions(s) {
+  if (posePhotos(s.done.expressions).length < POSE_STEPS.length) return guided(s, "expressions");
+  return expressionsDone(s);
+}
+
+function expressionsDone(s) {
+  const photos = posePhotos(s.done.expressions), weak = photos.filter((f) => f.reached === false || f.check?.flag).length;
+  menu(h("h1", {}, "Expressions done"),
+    h("p", {}, `${photos.length} photos are saved.${weak ? ` ${weak} of them came out weaker or less sharp than hoped. That's fine, the file says which.` : ""}`),
+    photos.length ? expressionsButton(s, true) : null,
+    h("button", { class: "wide", onclick: attempt(async () => {
+      if (!await ask("Delete the expression photos and do them again?", "Delete them")) return;
+      await api("DELETE", `people/${s.id}/photo/expressions/all`);
+      guided(await api("GET", `people/${s.id}`), "expressions");
+    }) }, "Do them again"),
+    h("button", { class: "wide", onclick: () => person(s.id) }, "Back to the list"));
 }
 
 /** Half a scan from another time never fits the other half. */
@@ -1321,13 +1353,16 @@ function guided(s, section) {
     if (verdict.good) return verdictScreen(s, verdict);
     if (verdict.over || !sameSitting(s.done.head)) return restartScreen(s);
   }
-  const steps = faces ? EXPRESSIONS.map(([id, say]) => ({ id, say, yaw: 0, pitch: 0 })) : [...FACE_STEPS]; // Skip changes the order, so it needs its own list.
-  const got = new Set(faces ? s.done.expressions.map((f) => f.pass) : s.done.head.filter((f) => f.pass === "turn").map((f) => steps[f.bin]?.id));
+  const steps = faces ? [...POSE_STEPS] : [...FACE_STEPS]; // Skip changes the order, so it needs its own list.
+  const got = new Set(faces ? posePhotos(s.done.expressions).map((f) => `${f.pass}_${f.view}`) : s.done.head.filter((f) => f.pass === "turn").map((f) => steps[f.bin]?.id));
   const tries = new Map();
-  const good = s.done[section].filter((f) => f.check).map((f) => ({ ...f.check, iso: f.iso, ms: f.exposure_ms, ...steps[f.bin] }));
+  const good = faces ? [] : s.done.head.filter((f) => f.check).map((f) => ({ ...f.check, iso: f.iso, ms: f.exposure_ms, ...steps[f.bin] }));
   let landmarker = null, running = false, closed = false, shooting = false, spoken = "", frame = 0;
   let live = null, last = null, lostAt = 0, base = null, rest = null, stillSince = 0, stepSince = 0, shown = { yaw: 0, pitch: 0 }, tookAt = -1e9, dark = false, checkedLight = 0, placed = false;
   let turnedAt = -1e9, seenAt = 0, timed = false, renewing = false, renewedAt = 0, renewals = 0, straight = true, wrote = 0, restarts = 0, lit = false, checking = false, small = 0, lastPrint = "", changedAt = 0, briefing = false;
+  // Only for expressions: whether the face was asked for, how long it's being held, its strongest moment and the photos taken of it so far.
+  let asked = false, heldSince = 0, strength = 0, peak = 0, peakAt = 0, takes = [];
+  if (faces) rest = posePhotos(s.done.expressions).find((f) => f.pass === "neutral" && f.view === "front")?.shapes ?? null;
 
   const video = h("video", { muted: true, playsInline: true, autoplay: true });
   const model = h("canvas", { class: "guide", "aria-hidden": "true" }), ring = h("canvas", { class: "ring", width: 520, height: 520, "aria-hidden": "true" });
@@ -1335,7 +1370,14 @@ function guided(s, section) {
   const stage = h("div", { class: "face" }, h("div", { class: "shape" }, model, arrow), say, h("div", { class: "mirrorbox" }, h("div", { class: "lens" }, video), ring));
   const info = h("p", { class: "dim" }), warn = h("p", { class: "bad" });
   const main = h("button", { class: "go wide", disabled: true, onclick: attempt(async () => (running ? stop() : lit ? begin() : checkLight())) }, "Start");
-  const skip = h("button", { class: "wide", hidden: true, onclick: () => { const c = current(); if (c) { steps.push(...steps.splice(steps.indexOf(c), 1)); next(); } } }, "Skip this one for now");
+  const skip = h("button", { class: "wide", hidden: true, onclick: () => {
+      const c = current();
+      if (!c || shooting) return;
+      if (faces) for (const x of steps.filter((x) => x.pose === c.pose)) steps.splice(steps.indexOf(x), 1);
+      else steps.push(...steps.splice(steps.indexOf(c), 1));
+      next();
+    },
+  }, faces ? "Skip this face" : "Skip this one for now");
   const timer = h("button", { class: "wide", hidden: true, onclick: () => { timed = true; stepSince = performance.now(); } }, "Take this one on a timer");
   const status = h("p", { class: "dim status" });
   const clear = h("button", {
@@ -1371,7 +1413,11 @@ function guided(s, section) {
       if (closed) return;
       // Every iPhone this runs on has a front camera of 7 megapixels or more.
       const soft = area(test.size) < 6e6, problem = soft ? "The camera only gives small photos" : lightProblem(test) ?? (!test.iso && tooDark(video) ? "Too dark for a sharp face" : null);
-      if (!problem) { lit = true; return begin(); }
+      if (!problem) {
+        lit = true;
+        if (faces) await camera.lock();
+        return begin();
+      }
       say.textContent = problem;
       warn.textContent = soft ? `${megapixels(test.size)} megapixels instead of about 12. Close every other app that uses the camera, turn off Low Power Mode, swipe this app away and open it again.` : `Turn the screen brightness all the way up and hold the phone closer. If that's not enough, face a window in daylight, or turn on every lamp in front of you. In dim light the phone smears the skin away.${lightReading({ ...test, lens: "front" })}`;
       main.textContent = "Check again";
@@ -1390,11 +1436,12 @@ function guided(s, section) {
     spoken = "";
     flashButton.hidden = true; // The light has to stay the same from here on.
     document.body.classList.add("running");
+    if (faces && current()?.view === "side") got.delete(`${current().pose}_front`); // The face was let go, so it starts again from the front.
     if (got.size) return next();
     // How it works comes first. The photos wait for it.
     briefing = true;
-    say.textContent = "Keep the phone still. Move only your head";
-    cue.say("intro self").finally(() => { briefing = false; if (!closed && running) next(); });
+    say.textContent = faces ? "Copy each face strongly and hold it until the chime" : "Keep the phone still. Move only your head";
+    cue.say(faces ? "intro faces" : "intro self").finally(() => { briefing = false; if (!closed && running) next(); });
   }
 
   function stop() {
@@ -1414,6 +1461,13 @@ function guided(s, section) {
     renewals = 0;
     refresh();
     if (!step) return finish();
+    if (faces) {
+      heldSince = peak = 0;
+      takes = [];
+      asked = step.view === "side";
+      if (asked) cue.order(step.say);
+      return;
+    }
     if (step.say !== spoken) { spoken = step.say; cue.say(step.say); }
   }
 
@@ -1426,10 +1480,9 @@ function guided(s, section) {
     main.disabled = false;
     if (current()) { say.textContent = "Paused"; return; } // A photo could not be stored after all.
     const fresh = await api("GET", `people/${s.id}`), verdict = headVerdict(fresh.done.head, true);
-    if (faces || verdict.good) { cue.finished(); if (!faces) await cue.say("Good scan"); }
+    if (faces || verdict.good) { cue.finished(); await cue.say(faces ? "All faces done" : "Good scan"); }
     if (closed) return;
-    if (!faces) return verdictScreen(fresh, verdict);
-    main.replaceWith(h("button", { class: "go wide", onclick: () => person(s.id) }, "Back to the list"));
+    return faces ? expressionsDone(fresh) : verdictScreen(fresh, verdict);
   });
 
   /** A photo that isn't good enough is never kept. Says why and tries again, and after three tries offers to move on. */
@@ -1457,7 +1510,63 @@ function guided(s, section) {
     }
   }
 
+  /**
+   * Takes a photo of an expression. Nobody gets stuck on a face: after three photos the best one is kept, whatever is wrong with it,
+   * and the file says so.
+   */
+  async function shootFace(step) {
+    shooting = true;
+    const aim = peak;
+    try {
+      const blob = await camera.shoot();
+      if (closed) return;
+      const check = await inspect(landmarker, blob, 0.25, 4);
+      if (closed) return;
+      if (camera.weak || area(check.size) < 6e6) {
+        small += 1;
+        cue.again();
+        if (small < 3) return await camera.reopen();
+        stop();
+        warn.textContent = "The camera now only gives small, soft photos. Close this app completely, open it again and continue here. Your photos are kept.";
+        return;
+      }
+      small = 0;
+      const made = check.shapes && (step.pose === "neutral" || rest) ? poseStrength(step.pose, check.shapes, rest) : null;
+      let problem = landmarker ? photoProblem({ ...step, pass: "hairline" }, check, { pixels: 900 }, []) : null;
+      if (!problem && step.pose !== "eyes_closed_lips_pressed" && check.blink > (["smile", "angry"].includes(step.pose) ? 0.7 : 0.5)) problem = { kind: "eyes", text: "The eyes were closed" };
+      if (!problem && made !== null && aim >= 1 && made < 0.8 * Math.min(aim, 1.2)) problem = { kind: "weak", text: "Keep holding it" };
+      takes.push({ blob, check, made, problem, at: performance.now() });
+      if (problem && takes.length < 3 && !timed) {
+        cue.again();
+        cue.order(problem.text);
+        stepSince = performance.now();
+        heldSince = peak = 0;
+        return;
+      }
+      const usable = (x) => !x.problem || x.problem.kind === "weak";
+      const best = takes.reduce((a, b) => (usable(b) - usable(a) || (b.made ?? 0) - (a.made ?? 0)) > 0 ? b : a), pose = best.check.pose;
+      cue.took();
+      tookAt = performance.now();
+      got.add(step.id);
+      if (step.id === "neutral_front" && best.check.shapes) rest = best.check.shapes;
+      outbox.add({
+        path: `people/${s.id}/photo/${section}`, blob: best.blob,
+        info: {
+          pass: step.pose, view: step.view, bin: null, lens: "front", timestamp_s: best.at / 1000, white_balance_locked: camera.whiteBalanceLocked,
+          check: { ...kept(best.check), flag: best.problem?.kind ?? null },
+          reached: best.made === null ? null : best.made >= 1, strength: best.made === null ? null : Math.round(best.made * 100) / 100,
+          shapes: best.check.shapes && Object.fromEntries(Object.entries(best.check.shapes).map(([k, v]) => [k, Math.round(v * 1e4) / 1e4])),
+          points: best.check.points, points_image_size: best.check.shown,
+          head_pose: pose && { yaw_deg: pose.yaw - (base?.yaw ?? 0), pitch_deg: pose.pitch - (base?.pitch ?? 0), roll_deg: pose.roll, matrix: best.check.matrix, exact: true },
+        },
+        failed() { got.delete(step.id); stop(); refresh(); },
+      });
+      if (running) next();
+    } catch (e) { if (!e.outdated) toast(e.message); } finally { shooting = false; }
+  }
+
   async function shoot(step) {
+    if (faces) return shootFace(step);
     shooting = true;
     const pose = live ?? last;
     try {
@@ -1465,7 +1574,7 @@ function guided(s, section) {
       if (closed) return;
       const check = await inspect(landmarker, blob, 0.25);
       if (closed) return;
-      let problem = photoProblem(faces ? { ...step, pass: "hairline" } : step, check, { pixels: 900 }, faces ? [] : good);
+      let problem = photoProblem(step, check, { pixels: 900 }, good);
       if (!problem && camera.weak) problem = { kind: "small", text: "The camera didn't give a real photo" };
       if (!problem && !check.iso && tooDark(video)) problem = { kind: "dark", text: "Too dark for a sharp face" };
       const flag = problem && tolerated(step, problem, check, tries.get(step.id) ?? 0) ? problem.kind : null;
@@ -1477,7 +1586,7 @@ function guided(s, section) {
       outbox.add({
         path: `people/${s.id}/photo/${section}`, blob,
         info: {
-          pass: faces ? step.id : "turn", bin: faces ? null : numbers.get(step.id), timestamp_s: tookAt / 1000, check: { ...kept(check), flag },
+          pass: "turn", bin: numbers.get(step.id), timestamp_s: tookAt / 1000, check: { ...kept(check), flag },
           head_pose: pose && { yaw_deg: pose.yaw, pitch_deg: pose.pitch, roll_deg: pose.roll, matrix: pose.matrix, exact: !!live && !step.profile },
         },
         failed() { got.delete(step.id); stop(); refresh(); },
@@ -1492,6 +1601,7 @@ function guided(s, section) {
     if (!step) return null;
     if (!landmarker || timed) { // No tracker, or it can't see this person: a slow countdown instead.
       const left = Math.ceil((4500 - waited) / 1000);
+      if (faces && !asked) { asked = true; cue.order(step.say); }
       if (left <= 0) shoot(step);
       return { text: `${step.say}${step.profile ? ", all the way to the side" : ""}. Photo in ${Math.max(1, left)}`, arrow: null };
     }
@@ -1510,12 +1620,20 @@ function guided(s, section) {
     if (problem) { stillSince = 0; return { text: problem, arrow: null, straight: true }; }
     const still = now - stillSince;
     if (faces) {
-      if (!inPosition({ yaw: 0, pitch: 0 }, live)) return { text: "Look straight at the phone", arrow: null, straight: true };
-      const made = makesFace(step.id, face.shapes, rest);
-      if (step.id === "neutral" && made) rest = face.shapes;
-      const left = Math.ceil(((made === null ? 4500 : 9000) - waited) / 1000);
-      if (stillSince && ((made && still > 600 && waited > 1200) || left <= 0)) { shoot(step); return { text: "Hold it", arrow: null }; }
-      return { text: made ? "Hold it" : left <= 3 ? `${step.say}. Photo in ${Math.max(1, left)}` : step.say, arrow: null };
+      if (!atPose(step, live)) {
+        heldSince = peak = 0;
+        if (step.view === "front") return { text: "Look straight at the phone", arrow: null, straight: true };
+        return live.yaw < step.yaw && (waited < 3000 || cue.talking) ? { text: step.say, arrow: "left" } : headHint(step, live);
+      }
+      if (!asked) { asked = true; stepSince = now; cue.order(step.say); }
+      strength = poseStrength(step.pose, face.shapes, rest);
+      if (strength > peak * 1.03) { peak = strength; peakAt = now; }
+      if (!heldSince && cue.talking) return { text: step.view === "side" ? "Hold it" : step.say, arrow: null };
+      heldSince ||= now;
+      // The photo is for the strongest moment: the face is there and doesn't get any stronger. Someone who can't make it gets a photo of their best try.
+      const held = now - heldSince, strong = strength >= 1 && strength >= peak * 0.9;
+      if ((strong && now - peakAt > 450 && held > 600 && still > 300 && stillSince) || (held > 6000 && strength >= peak * 0.85) || held > 8000) { shoot(step); return { text: "Hold it", arrow: null }; }
+      return { text: strong ? "Hold it" : held > 2500 && step.pose !== "neutral" ? "Stronger. As much as you can" : step.view === "side" ? "Hold it" : step.say, arrow: null };
     }
     if (step.profile) {
       if (Math.abs(live.yaw) > 72 && still > 400 && stillSince) { shoot(step); return { text: "Hold still", arrow: null }; }
@@ -1581,7 +1699,7 @@ function guided(s, section) {
     }
     if (now - wrote > 500) {
       wrote = now;
-      status.textContent = [`Version ${VERSION}`, `picture ${video.videoWidth}x${video.videoHeight}`, !landmarker ? "no tracking" : live ? `turn ${Math.round(live.yaw)}, tilt ${Math.round(live.pitch)}, distance ${Math.round(live.distance)}` : "no face", `position ${step?.id ?? "none"}`, `restarts ${restarts}`].join(" · ");
+      status.textContent = [`Version ${VERSION}`, `picture ${video.videoWidth}x${video.videoHeight}`, !landmarker ? "no tracking" : live ? `turn ${Math.round(live.yaw)}, tilt ${Math.round(live.pitch)}, distance ${Math.round(live.distance)}` : "no face", `position ${step?.id ?? "none"}${faces ? ` ${strength.toFixed(2)}` : ""}`, `restarts ${restarts}`].join(" · ");
     }
     if (order) {
       say.textContent = order.text;
@@ -1598,7 +1716,7 @@ function guided(s, section) {
       const t = Math.min(1, ((now - stepSince) % 2400) / 1100), ease = t * t * (3 - 2 * t);
       const goal = { yaw: from.yaw + (step.yaw - from.yaw) * ease, pitch: from.pitch + (step.pitch - from.pitch) * ease };
       for (const k of ["yaw", "pitch"]) shown[k] += (goal[k] - shown[k]) * 0.25;
-      guide.draw({ ...shown, expression: faces ? step.id : null, amount: faces ? ease : 0, done: green });
+      guide.draw({ ...shown, expression: faces ? step.pose : null, amount: !faces ? 0 : step.view === "side" ? 1 : ease, done: green });
     } else guide.draw({ done: true });
     stage.classList.toggle("took", green);
     drawRing(ring, got.size / steps.length, green, !running ? (step ? false : null) : live ? (Math.abs(live.yaw) < 35 ? placed : null) : straight ? false : null);
@@ -1608,7 +1726,7 @@ function guided(s, section) {
     h("h1", {}, faces ? "Expressions" : "Face scan"),
     flash.layer, stage, info, warn, main, flashButton, timer, skip,
     h("p", { class: "dim" }, faces
-      ? "Copy the 3D head and hold it. The photo takes itself and you hear a chime."
+      ? "Copy the 3D head, as strongly as you can, and hold it until the chime. The photo takes itself. Turn the brightness all the way up and stay close. Stand the phone up at eye level, or hold it still, a bit more than a foot (35 cm) away. No glasses, hair out of the face. Beard and hair the same as in the face scan, if there is one."
       : "The screen is your flash. Turn the brightness all the way up and stay close. Stand the phone up at eye level, or hold it still, a bit more than a foot (35 cm) away. Move only your head and copy the 3D head. Each photo takes itself: you hear a chime and the circle flashes green. No glasses, hat, hood or chain. Collar open so the neck shows, long hair behind your ears, mouth closed."),
     clear, voiceButton(),
     h("button", { class: "wide", onclick: attempt(async () => { await outbox.empty(); await person(s.id); }) }, "Back"),

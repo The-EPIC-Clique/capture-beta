@@ -2,7 +2,7 @@
 // There is no upload code here, and the page's own rules (see build_phone.py) stop it from contacting any address.
 
 import { Zip, cleanJpeg, measureWav, sha256, sharpnessOf } from "./files.js";
-import { AROUND_STEPS, FACE_STEPS, VERSION, headVerdict } from "./logic.js";
+import { AROUND_STEPS, FACE_STEPS, VERSION, headVerdict, posePhotos } from "./logic.js";
 import script from "./script.js";
 
 const SCOPES = ["body_likeness", "face_likeness", "voice_recording", "voice_synthesis"];
@@ -116,7 +116,7 @@ const routes = {
 
   async "GET people/:id"([id]) {
     const { manifest, indexes } = await change(({ get }) => person(get, id), "readonly");
-    const frames = (s) => (indexes[s]?.frames ?? []).map((f) => ({ id: f.id, pass: f.pass, bin: f.bin, sharpness: f.sharpness, image_size: f.image_size, taken_at: f.taken_at, iso: f.iso, exposure_ms: f.exposure_ms, check: f.check }));
+    const frames = (s) => (indexes[s]?.frames ?? []).map((f) => ({ id: f.id, pass: f.pass, bin: f.bin, sharpness: f.sharpness, image_size: f.image_size, taken_at: f.taken_at, iso: f.iso, exposure_ms: f.exposure_ms, check: f.check, ...(f.view ? { view: f.view, reached: f.reached, shapes: f.shapes } : {}) }));
     return {
       id, name: manifest.subject.display_name, self: manifest.capture_mode === "self", creator: manifest.consent.creator_name, scopes: manifest.consent.scopes,
       done: { lens: indexes.head?.camera === "rear_telephoto" ? "telephoto" : "wide", body: frames("body"), head: frames("head"), expressions: frames("expressions"), portraits: (indexes.portraits?.shots ?? []).map((s) => s.id) },
@@ -149,13 +149,14 @@ const routes = {
         index.shots.push({ id: name, image: `portraits/images/${name}.jpg`, image_size: size, intrinsics, intrinsics_source, upright_rotation_cw_deg: lens.upright, distance_m: null, depth: null });
         p.manifest.sections.portraits = { index: "portraits/portraits.json", count: index.shots.length };
       } else {
-        const index = (p.indexes[section] ??= { section, camera: p.manifest.capture_mode === "self" ? "front_wide" : info.lens === "telephoto" ? "rear_telephoto" : "rear_wide", pose_space: "none", exposure_locked: false, white_balance_locked: false, frames: [] });
+        const index = (p.indexes[section] ??= { section, camera: info.lens === "front" || p.manifest.capture_mode === "self" ? "front_wide" : info.lens === "telephoto" ? "rear_telephoto" : "rear_wide", pose_space: "none", exposure_locked: false, white_balance_locked: false, frames: [] });
         name = String(Math.max(-1, ...index.frames.map((x) => Number(x.id))) + 1).padStart(6, "0");
         index.white_balance_locked ||= info.white_balance_locked === true;
         index.frames.push({
           id: name, pass: info.pass, timestamp_s: number(info.timestamp_s) ?? 0, image: `${section}/images/${name}.jpg`, image_size: size, intrinsics, intrinsics_source,
           camera_to_pose_space: null, upright_rotation_cw_deg: lens.upright, exposure_ms: lens.exposure ? lens.exposure * 1000 : null, iso: lens.iso, tracking: "none",
           sharpness, heading_deg: number(info.heading_deg), elevation_deg: number(info.elevation_deg), taken_at: now(), bin: info.bin ?? null, head_pose: info.head_pose ?? null, check: info.check ?? null, torch: info.torch === true, depth: null, face: null,
+          ...(section === "expressions" && info.view ? { camera: "front_wide", mirrored: false, view: info.view, reached: info.reached, strength: info.strength, shapes: info.shapes, points: info.points, points_image_size: info.points_image_size } : {}),
         });
         p.manifest.sections[section] = { index: `${section}/frames.json`, count: index.frames.length };
       }
@@ -293,13 +294,13 @@ export function facePhotos(frames) {
 }
 
 /**
- * One file under `limit` bytes with only the face photos, small enough to attach in a chat. It is a bundle like any other.
+ * One file under `limit` bytes with only the face photos or only the expressions, small enough to attach in a chat. It is a bundle like any other.
  * Photos stay untouched when they fit. Otherwise the ones the likeness depends on, from the front, close up and straight from the side for the ears, keep all their
  * pixels and are compressed no more than needed. The others only give the shape, so they are saved at half the width and height.
  */
-export async function faceFile(id, limit, progress) {
+export async function faceFile(id, limit, progress, section = "head") {
   const { manifest, indexes } = await change(({ get }) => person(get, id), "readonly");
-  const frames = facePhotos(indexes.head?.frames ?? []);
+  const faces = section === "expressions", all = indexes[section]?.frames ?? [], frames = faces ? posePhotos(all) : facePhotos(all);
   if (!frames.length) throw new Error("There are no face photos in this scan yet.");
   const load = async (path) => {
     const buffer = await read("files", key(id, path));
@@ -307,9 +308,9 @@ export async function faceFile(id, limit, progress) {
     return buffer;
   };
   const signature = manifest.consent.signature_file, signed = signature ? await load(signature) : null;
-  const room = limit - (signed?.byteLength ?? 0) - 60_000 - 2_000 * frames.length; // The lists and the consent.
+  const room = limit - (signed?.byteLength ?? 0) - 60_000 - (faces ? 25_000 : 2_000) * frames.length; // The lists and the consent.
   const self = manifest.capture_mode === "self", steps = self ? FACE_STEPS : AROUND_STEPS;
-  const main = frames.map((f) => { const x = steps[f.bin]; return !!x && (x.pass === "close" || x.id === "above_0" || x.profile || (x.pitch === 0 && (Math.abs(x.yaw) <= 45 || Math.abs(x.yaw) === 90) && !["end", "hairline"].includes(x.pass))); });
+  const main = frames.map((f) => { if (faces) return f.view === "front"; const x = steps[f.bin]; return !!x && (x.pass === "close" || x.id === "above_0" || x.profile || (x.pitch === 0 && (Math.abs(x.yaw) <= 45 || Math.abs(x.yaw) === 90) && !["end", "hairline"].includes(x.pass))); });
   const of = (i, q) => (main[i] ? q : Math.min(0.85, q + 0.05)), size = (i) => (main[i] || !main.includes(true) ? 1 : 0.5);
   let photos = [], total = 0, quality = null;
   for (const f of frames) total += (await load(f.image)).byteLength;
@@ -359,9 +360,9 @@ export async function faceFile(id, limit, progress) {
 
   const json = (x) => new TextEncoder().encode(JSON.stringify(x)).buffer, zip = new Zip(), sums = [];
   const put = async (path, buffer) => { sums.push([path, await sha256(buffer)]); zip.add(`${id}/${path}`, buffer); };
-  await put("manifest.json", json({ ...manifest, sections: { head: { ...manifest.sections.head, count: frames.length } } }));
+  await put("manifest.json", json({ ...manifest, sections: { [section]: { ...manifest.sections[section], count: frames.length } } }));
   if (signed) await put(signature, signed);
-  await put("head/frames.json", json({ ...indexes.head, verdict: headVerdict(indexes.head.frames, self), frames: frames.map((f, i) => {
+  await put(`${section}/frames.json`, json({ ...indexes[section], ...(faces ? {} : { verdict: headVerdict(all, self) }), frames: frames.map((f, i) => {
     if (!quality) return f;
     const k = size(i), image_size = f.image_size.map((v) => Math.round(v * k));
     return { ...f, image_size, intrinsics: f.intrinsics?.map((v) => v * k) ?? null, recompressed: of(i, quality), scaled: k };
@@ -371,7 +372,7 @@ export async function faceFile(id, limit, progress) {
   zip.add(`${id}/files.sha256`, new TextEncoder().encode(sums.map(([p, s]) => `${s}  ${p}\n`).join("")).buffer);
   const blob = zip.blob();
   if (blob.size > limit) throw new Error("This came out too big for one file. Use the button for everything in parts instead.");
-  return { name: `${id}_face.zip`, blob, photos: frames.length, quality };
+  return { name: `${id}_${faces ? "expressions" : "face"}.zip`, blob, photos: frames.length, quality };
 }
 
 /** Size and camera settings of a photo that isn't kept. */

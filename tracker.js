@@ -61,7 +61,7 @@ export const tracker = {
     const n = r.faceLandmarks[0].length;
     return {
       skin: withSkin ? skinOf(g, r.faceLandmarks[0]) : null,
-      matrix: [...r.facialTransformationMatrixes[0].data], x: x / n, y: y / n,
+      points: r.faceLandmarks[0], matrix: [...r.facialTransformationMatrixes[0].data], x: x / n, y: y / n,
       shapes: Object.fromEntries((r.faceBlendshapes[0]?.categories ?? []).map((c) => [c.categoryName, c.score])),
     };
   },

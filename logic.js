@@ -1,7 +1,7 @@
 // Pure functions, tested with node. Nothing here touches the page.
 
 /** The phone version's number. web/server.py has the same one. */
-export const VERSION = "0.9.0";
+export const VERSION = "0.10.0";
 
 const RAD = Math.PI / 180;
 
@@ -163,19 +163,50 @@ export function framing(face, distance) {
   return null;
 }
 
-/** Whether an expression is being made, compared with that person's relaxed face. Null: the tracker can't tell this one. */
-export function makesFace(id, now, rest) {
-  const more = (...names) => names.reduce((n, k) => n + (now[k] ?? 0) - (rest?.[k] ?? 0), 0) / names.length;
-  const tests = {
-    neutral: () => (now.jawOpen ?? 0) < 0.15 && (now.mouthSmileLeft ?? 0) < 0.35 && (now.eyeBlinkLeft ?? 0) < 0.5,
-    smile: () => more("mouthSmileLeft", "mouthSmileRight") > 0.4,
-    jaw_open: () => more("jawOpen") > 0.45,
-    brows_up: () => more("browInnerUp", "browOuterUpLeft", "browOuterUpRight") > 0.35,
-    brows_down: () => more("browDownLeft", "browDownRight") > 0.3,
-    eyes_closed: () => more("eyeBlinkLeft", "eyeBlinkRight") > 0.4,
-    pucker: () => more("mouthPucker") > 0.4,
-  };
-  return tests[id] ? tests[id]() : null;
+/**
+ * The faces of the expression scan, agreed with the face rig. The first ones are also photographed with the head turned, for the depth.
+ * That photo comes right after the one from the front, while the face is held.
+ */
+export const FACE_POSES = [
+  { pose: "neutral", say: "Relaxed face, mouth closed", side: true },
+  { pose: "smile", say: "Big smile with teeth", side: true },
+  { pose: "jaw_open", say: "Mouth wide open", side: true },
+  { pose: "ee", say: "Say cheese: teeth together, lips pulled apart", side: true },
+  { pose: "oo", say: "Say ooh: lips in a tight pucker", side: true },
+  { pose: "oh", say: "Say oh: round, open mouth" },
+  { pose: "angry", say: "Angry: hard frown, nose wrinkled" },
+  { pose: "surprised", say: "Eyebrows up, eyes wide open" },
+  { pose: "eyes_closed_lips_pressed", say: "Eyes closed, lips pressed together" },
+];
+export const POSE_STEPS = FACE_POSES.flatMap(({ pose, say, side }) => [
+  { id: `${pose}_front`, pose, view: "front", yaw: 0, pitch: 0, say },
+  ...(side ? [{ id: `${pose}_side`, pose, view: "side", yaw: 35, pitch: 0, say: "Keep that face and turn a little to your LEFT" }] : []),
+]);
+
+/** Whether the head is turned right for this photo. Open jaws and raised brows make the tracker's angles less exact, so this is generous. */
+export const atPose = (step, a) => Math.abs(a.yaw - step.yaw) <= (step.view === "front" ? 7 : 10) && Math.abs(a.pitch - step.pitch) <= 16;
+
+/** How strongly a face is made, compared with that person's relaxed face. 1 is clearly there, a strong one goes beyond it. */
+export function poseStrength(pose, now, rest) {
+  const more = (goal, ...names) => Math.max(0, names.reduce((n, k) => n + (now[k] ?? 0) - (rest?.[k] ?? 0), 0) / names.length / goal);
+  const both = (k) => [`${k}Left`, `${k}Right`];
+  return {
+    neutral: () => ((now.jawOpen ?? 0) < 0.15 && (now.mouthSmileLeft ?? 0) < 0.35 && (now.eyeBlinkLeft ?? 0) < 0.5 ? 1 : 0.5),
+    smile: () => more(0.45, ...both("mouthSmile")),
+    jaw_open: () => more(0.5, "jawOpen"),
+    ee: () => more(0.25, ...both("mouthUpperUp"), ...both("mouthLowerDown")),
+    oo: () => more(0.4, "mouthPucker"),
+    oh: () => more(0.2, "jawOpen", "mouthFunnel"),
+    angry: () => more(0.3, ...both("browDown")),
+    surprised: () => more(0.35, "browInnerUp", ...both("browOuterUp")),
+    eyes_closed_lips_pressed: () => more(0.35, ...both("eyeBlink")),
+  }[pose]();
+}
+
+/** The photos that count: the last one of each face and view. Older expression photos have no view. */
+export function posePhotos(frames) {
+  const last = new Map(frames.filter((f) => f.view).map((f) => [`${f.pass}_${f.view}`, f]));
+  return POSE_STEPS.map((x) => last.get(x.id)).filter(Boolean);
 }
 
 export const area = (size) => (size ? size[0] * size[1] : 0);
