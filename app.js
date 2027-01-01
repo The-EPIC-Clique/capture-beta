@@ -2,6 +2,7 @@ import { AROUND_STEPS, BACK_STEPS, Coverage, FACE_POSES, FACE_STEPS, LENSES, POS
 import { guideHead } from "./guide.js";
 import { music } from "./music.js";
 import { tracker } from "./tracker.js";
+import { HEIGHTS, h, icon, insideAnotherApp } from "./ui.js";
 
 const CONSENT_VERSION = "1";
 const CONSENT_TEXT = "I agree to be scanned and recorded by the person named as creator, for characters in the games described below. I chose which parts I agree to: my body, my face, recordings of my voice, and an AI voice made from those recordings. Nothing I left off may be used. I can change my mind later by telling the creator, who will then delete my files and stop making anything new from them. My files must not be sold, posted publicly, or used to make me appear to say or do something outside those games without asking me again.";
@@ -24,18 +25,6 @@ const store = PHONE ? await import("./local.js") : null;
 const app = document.getElementById("app");
 let leave = () => {};
 
-function h(tag, props = {}, ...kids) {
-  const el = document.createElement(tag);
-  for (const [k, v] of Object.entries(props)) {
-    if (k === "class") el.className = v;
-    else if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
-    else if (k in el) el[k] = v;
-    else el.setAttribute(k, v);
-  }
-  el.append(...kids.flat().filter((x) => x != null && x !== false));
-  return el;
-}
-
 /** A screen that uses the camera or microphone: no music, no effects. */
 function show(...kids) {
   music.stop();
@@ -50,8 +39,44 @@ function menu(...kids) {
   music.play();
 }
 
+/** The three top screens, with the bar at the bottom. Everything else covers it, so there is only one thing to do there. */
+const TABS = [["studio", "Studio", () => home()], ["invite", "Invite", () => inviteScreen()], ["people", "People", () => peopleScreen()]];
+function tabbed(name, ...kids) {
+  menu(...kids);
+  document.body.classList.add("tabbed");
+  const bar = document.getElementById("tabs");
+  if (!bar.childElementCount) bar.append(h("i", { class: "bubble", "aria-hidden": "true" }), ...TABS.map(([id, label, go]) => h("button", { id: `tab-${id}`, onclick: go }, icon(id), label)));
+  bar.dataset.at = TABS.findIndex(([id]) => id === name);
+  for (const [id] of TABS) document.getElementById(`tab-${id}`).setAttribute("aria-current", id === name ? "page" : "false");
+}
+
+/** The top of a screen: where you are, and the way back. */
+const top = (title, back, ...extra) => h("header", { class: "top" }, back ? h("button", { class: "round", "aria-label": "Back", onclick: back }, icon("back")) : null, h("h1", {}, title), extra);
+/** Back to a person's steps, after every photo is stored. */
+const toSteps = (s) => attempt(async () => { await outbox.empty(); await person(s.id); });
+/** The one thing to do next, always in reach of the thumb. */
+const dock = (...kids) => h("div", { class: "dock" }, kids);
+const note = (name, title, text) => h("div", { class: "note" }, icon(name), h("p", {}, h("b", {}, title), text));
+
+function soundButton() {
+  const button = h("button", { class: "round", onclick: () => { music.toggle(); draw(); } });
+  const draw = () => { button.replaceChildren(icon(music.on ? "sound" : "mute")); button.setAttribute("aria-label", `Music ${music.on ? "on" : "off"}`); };
+  draw();
+  return button;
+}
+
+/** Less common things, out of the way until someone wants them. */
+function sheet(...choices) {
+  const box = h("dialog", { class: "sheet", onclose: () => box.remove(), onclick: (e) => { if (e.target === box) box.close(); } },
+    choices.filter(Boolean).map(([label, go, danger]) => h("button", { class: danger ? "wide danger" : "wide", onclick: () => { box.close(); go(); } }, label)),
+    h("button", { class: "wide", onclick: () => box.close() }, "Close"));
+  document.body.append(box);
+  box.showModal();
+}
+
 function render(kids) {
   atHome = false;
+  document.getElementById("toast").hidden = true;
   leave();
   leave = () => {};
   app.replaceChildren(...kids.flat().filter((x) => x != null && x !== false));
@@ -59,9 +84,10 @@ function render(kids) {
 }
 
 let toastTimer;
-function toast(text) {
+function toast(text, good = false) {
   const t = document.getElementById("toast");
   t.textContent = text;
+  t.className = good ? "good" : "";
   t.hidden = false;
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => { t.hidden = true; }, 7000);
@@ -186,74 +212,96 @@ if (PHONE) {
   });
 }
 
+const brand = (title, line) => h("header", { class: "brand" }, logo(), h("h1", {}, title), line ? h("p", {}, line) : null);
+
 const home = attempt(async () => {
   if (updated) return location.reload();
   const start = await api("GET", "start");
   script = start.script;
   if (invite) { welcome(start.people); atHome = true; return; }
-  const label = () => `Music ${music.on ? "on" : "off"}`;
-  menu(
-    h("header", { class: "brand" }, logo(),
-      h("h1", {}, "3D Capture Studio"), h("p", {}, "Body / Face / Voice")),
-    PHONE ? h("p", { class: "dim" }, "Scans, recordings and signatures stay on this phone. This page has no upload. They only leave when you save a file.")
-      : h("p", { class: "dim" }, "Everything goes straight to your PC. Nothing is kept on this phone or sent anywhere else."),
-    PHONE && !(navigator.standalone || matchMedia("(display-mode: standalone)").matches) ? h("p", { class: "statement" }, h("b", {}, "Do this first: "),
-      "tap Safari's Share button, choose Add to Home Screen, and open 3D Capture from there. Scans made in this tab don't move over. In a normal tab the iPhone can clear unsaved scans after about a week without opening this page, and a private tab loses them when it closes.") : null,
-    h("button", { class: "go wide", onclick: consentScreen }, PHONE ? "Scan someone who is with you" : "Add a person"),
-    PHONE ? h("p", { class: "dim" }, "Best quality. One person sits still, the other moves the phone. To get scanned yourself, hand someone your phone.") : null,
-    PHONE ? h("button", { class: "wide", onclick: selfConsentScreen }, "Scan yourself, alone") : null,
-    PHONE ? h("button", { class: "wide", onclick: inviteScreen }, "Invite someone to scan themselves") : null,
-    start.people.length ? h("h2", {}, "People") : null,
-    start.people.map((p) => h("button", { class: "item", onclick: () => person(p.id) },
-      h("span", {}, p.name, h("small", {}, PHONE ? (p.finished ? "Saved to a file" : "Only on this phone, not saved to a file yet") : p.finished ? "Finished" : "In progress")), "›")),
-    h("button", { class: "wide quiet", onclick: (e) => { music.toggle(); e.target.textContent = label(); } }, label()),
-    PHONE ? h("p", { class: "dim status" }, `Version ${VERSION}`) : null,
-  );
+  const tile = (name, title, text, go, main) => h("button", { class: main ? "tile main" : "tile", onclick: go }, icon(name), h("span", {}, title, h("small", {}, text)), icon("next"));
+  const waiting = start.people.filter((p) => !p.finished).length;
+  if (!PHONE) {
+    menu(brand("3D Capture Studio", "Body / Face / Voice"), h("p", { class: "dim" }, "Everything goes straight to your PC. Nothing is kept on this phone or sent anywhere else."),
+      tile("camera", "Add a person", "They have to be with you", consentScreen, true), people(start.people));
+    atHome = true;
+    return;
+  }
+  const tab = !(navigator.standalone || matchMedia("(display-mode: standalone)").matches);
+  tabbed("studio", h("div", { class: "corner" }, soundButton()), brand("3D Capture Studio", "Turn your friends into characters"),
+    tile("invite", "Invite a friend", "They scan themselves on their own phone", inviteScreen, true),
+    tile("camera", "Scan someone here", "One sits still, the other moves the phone", consentScreen),
+    tile("face", "Scan myself", "Alone, with the front camera", selfConsentScreen),
+    waiting ? h("button", { class: "wide quiet", onclick: () => peopleScreen() }, `${waiting} ${waiting === 1 ? "scan" : "scans"} on this phone not sent yet`) : null,
+    tab ? h("details", { class: "glass" }, h("summary", {}, "Keep this app on your phone"),
+      h("p", {}, "Tap Safari's Share button, then Add to Home Screen, and open it from there. Scans made in this tab don't move over. In a tab, the iPhone can clear scans you haven't sent after about a week.")) : null,
+    h("p", { class: "dim status" }, `Nothing is uploaded. Scans stay on this phone until you send them. Version ${VERSION}`));
   atHome = true;
 });
 
-/** What an invited person sees. */
+const people = (list) => list.map((p) => h("button", { class: "tile", onclick: () => person(p.id) }, h("i", { class: "face-mark", "aria-hidden": "true" }, p.name.slice(0, 1)),
+  h("span", {}, p.name, h("small", {}, PHONE ? (p.finished ? "Sent" : "Not sent yet") : p.finished ? "Finished" : "In progress")), icon("next")));
+
+const peopleScreen = attempt(async () => {
+  const start = await api("GET", "start");
+  tabbed("people", top("People"), start.people.length ? people(start.people) : [
+    h("p", { class: "statement" }, "No scans on this phone yet. When you invite a friend, the scan is made on their phone and they send it to you."),
+    h("button", { class: "go wide", onclick: inviteScreen }, "Invite a friend")]);
+});
+
+/** What an invited person sees first. One button. */
 function welcome(people) {
-  const mine = people.filter((p) => p.self), faces = invite.only === "faces";
-  const go = (p) => (faces && p.scopes.face_likeness ? attempt(async () => expressions(await api("GET", `people/${p.id}`)))() : person(p.id));
-  menu(
-    h("header", { class: "brand" }, logo(), h("h1", {}, "3D Capture Studio"), h("p", {}, "Body / Face / Voice")),
-    h("p", {}, h("b", {}, invite.by), faces ? " asked you for nine quick faces, so your character can move like you, for: " : " asked you to scan yourself for: ", h("b", {}, invite.use)),
-    faces ? h("p", {}, "You copy a smile, a frown and so on in front of the front camera. It takes about 2 minutes and the photos take themselves. No new face scan. Nothing is uploaded: at the end you send the file yourself.")
-      : h("p", {}, "You scan your face with the front camera and read some lines out loud. You choose which of those you do. Nothing is uploaded: at the end you send the file yourself."),
-    h("div", { class: "statement" }, h("b", {}, "Before you start: "), `use Safari, not a private tab or a page inside another app. ${faces ? "Sit facing a window. Take off glasses and hats." : "Sit facing a window in a quiet room. Take off glasses and hats."} Try to finish and send it today, because the phone can clear unsent scans after about a week.`),
-    faces && mine.length ? h("h2", {}, "Tap your name") : null,
-    mine.map((p) => h("button", { class: "item", onclick: () => go(p) }, h("span", {}, p.name, h("small", {}, faces ? "Make the faces" : p.finished ? "Sent" : "Not sent yet, tap to continue")), "›")),
-    h("button", { class: faces && mine.length ? "wide" : "go wide", onclick: selfConsentScreen }, faces && mine.length ? "I'm not in this list" : mine.length ? "Start another scan" : "Start"),
-    h("button", { class: "wide quiet", onclick: () => { invite = null; localStorage.removeItem("epic-invite"); home(); } }, "Not here for this invite? Open the full app"),
-  );
+  const mine = people.filter((p) => p.self), faces = invite.only === "faces", last = mine[0];
+  const go = (p) => person(p.id);
+  const link = inviteLink(invite.by, invite.use, invite.only);
+  const wrong = insideAnotherApp(navigator.userAgent) || !navigator.mediaDevices?.getUserMedia;
+  const copy = attempt(async () => { await navigator.clipboard.writeText(link); toast("Link copied. Paste it in Safari.", true); });
+  menu(h("div", { class: "corner" }, soundButton()),
+    brand("You're the character", null),
+    wrong ? h("div", { class: "statement" }, h("b", {}, "Open this in Safari. "), "You're inside another app, where the camera doesn't work properly. Copy the link and paste it in Safari.") : null,
+    h("div", { class: "glass pitch" },
+    h("p", { class: "lead" }, h("b", {}, invite.by), faces ? " needs nine quick faces from you for " : " wants to put you in ", h("b", {}, invite.use), "."),
+    h("ol", { class: "three" }, [["check", "Sign"], faces ? ["smile", "Make faces"] : ["face", "Scan"], ["send", "Send"]].map(([name, text]) => h("li", {}, icon(name), text))),
+    h("p", { class: "dim center" }, `${faces ? "About 3 minutes" : "About 5 minutes"}, just you and your front camera. Nothing is uploaded. You send it to ${invite.by} yourself at the end.`)),
+    mine.length > 1 ? mine.slice(1).map((p) => h("button", { class: "tile", onclick: () => go(p) }, h("i", { class: "face-mark" }, p.name.slice(0, 1)), h("span", {}, p.name, h("small", {}, p.finished ? "Sent" : "Not sent yet")), icon("next"))) : null,
+    last ? h("button", { class: "wide quiet", onclick: selfConsentScreen }, `I'm not ${last.name}`) : null,
+    h("button", { class: "wide quiet", onclick: () => { invite = null; localStorage.removeItem("epic-invite"); home(); } }, "Not here for an invite? Open the full app"),
+    dock(wrong ? h("button", { class: "go wide", onclick: copy }, "Copy the link") : null,
+      h("button", { class: wrong ? "quiet wide" : "go wide", onclick: last ? () => go(last) : selfConsentScreen }, wrong ? "Try it here anyway" : last ? `Continue as ${last.name}` : "Let's go")));
+}
+
+function inviteLink(by, use, only) {
+  const lock = document.querySelector('meta[name="epic-lock"]')?.content ?? "";
+  return `${new URL("./invite.html", location.href.split("#")[0])}#${new URLSearchParams({ by, for: use, k: lock, ...(only ? { only } : {}) })}`;
 }
 
 function inviteScreen() {
-  const input = (label, value) => { const i = h("input", { type: "text", autocomplete: "off", maxLength: 200, value }); return [i, h("label", { class: "field" }, h("span", {}, label), i)]; };
-  const [by, byF] = input("Your name or group, as they know it", localStorage.getItem("epic-by") ?? "");
-  const [use, useF] = input("What the scan is for (which games)", localStorage.getItem("epic-use") ?? "");
-  const share = (only) => attempt(async () => {
+  const input = (label, value, placeholder) => { const i = h("input", { type: "text", autocomplete: "off", maxLength: 200, value, placeholder }); return [i, h("label", { class: "field" }, h("span", {}, label), i)]; };
+  const [by, byF] = input("Your name, as they know it", localStorage.getItem("epic-by") ?? "", "Bryce");
+  const [use, useF] = input("Which game it's for", localStorage.getItem("epic-use") ?? "", "The game's name");
+  let only = null;
+  const about = h("p", { class: "dim" });
+  const kind = (value, label) => { const i = h("input", { type: "radio", name: "kind", checked: value === only, onchange: () => { only = value; draw(); } }); return h("label", {}, i, h("span", {}, label)); };
+  const draw = () => { about.textContent = only ? "Nine quick faces, about 2 minutes. For someone whose face you already have." : "Face, back of the head and nine expressions, about 5 minutes. They can also record their voice."; };
+  const share = attempt(async () => {
     const who = by.value.trim(), what = use.value.trim();
     if (!who || !what) throw new Error("Fill in both, so they know what they are agreeing to.");
     localStorage.setItem("epic-by", who);
     localStorage.setItem("epic-use", what);
-    const lock = document.querySelector('meta[name="epic-lock"]')?.content ?? "";
-    const url = `${new URL("./invite.html", location.href)}#${new URLSearchParams({ by: who, for: what, k: lock, ...(only ? { only } : {}) })}`;
+    const url = inviteLink(who, what, only);
     if (navigator.share) {
-      try { await navigator.share({ title: "3D Capture Studio", text: `${who} ${only ? "needs nine quick faces from you" : "invited you to scan yourself"} for ${what}. Open this in Safari:`, url }); } catch (e) { if (e.name !== "AbortError") throw e; }
+      try { await navigator.share({ title: "3D Capture Studio", text: `${who} ${only ? "needs nine quick faces from you" : "wants to put you in a game"}: ${what}. Open this in Safari:`, url }); } catch (e) { if (e.name !== "AbortError") throw e; }
     } else {
       await navigator.clipboard.writeText(url);
-      toast("Link copied.");
+      toast("Link copied.", true);
     }
   });
-  menu(h("h1", {}, "Invite someone"),
-    h("p", {}, "They open the link on their own phone, read and sign the consent themselves, scan their face, record their voice, and send you the file. They don't need the access code."),
-    byF, useF, h("button", { class: "go wide", onclick: share() }, "Share invite link"),
-    h("button", { class: "wide", onclick: share("faces") }, "Share a link for only the expressions"),
-    h("p", { class: "dim" }, "Only the expressions: nine quick faces, about 2 minutes. For someone who already sent a face scan."),
-    h("p", { class: "dim" }, "Adults only. Anyone under 18 has to be scanned in person with a parent there. A body scan also needs a second person, so do that one together."),
-    h("button", { class: "wide", onclick: home }, "Back"));
+  tabbed("invite", top("Invite a friend"), byF, useF,
+    h("div", { class: "switch", role: "radiogroup", "aria-label": "What to ask for" }, kind(null, "Full scan"), kind("faces", "Only expressions")), about,
+    h("button", { class: "go wide", onclick: share }, "Send the invite"),
+    h("div", { class: "glass" }, h("p", {}, h("b", {}, "What happens next. "), "They open the link, sign, scan themselves and tap one button that sends the files to you. Save what they send and attach it to Claude.")),
+    h("p", { class: "dim" }, "Adults only. Anyone under 18 has to be scanned in person, with a parent there."));
+  draw();
 }
 
 // ---------- consent ----------
@@ -267,22 +315,23 @@ function consent(self) {
     return [input, h("label", { class: "field" }, h("span", {}, label), input)];
   };
   const check = (label, on = false) => {
-    const input = h("input", { type: "checkbox", checked: on });
-    return [input, h("label", { class: "check" }, input, label)];
+    const input = h("input", { type: "checkbox", checked: on, switch: true });
+    return [input, h("label", { class: "check" }, h("span", {}, label), input)];
   };
-  const [name, nameF] = field(self ? "First name or nickname, for the files" : "Name for the files");
-  const [creator, creatorF] = field("Who this is for (person or group)", { value: invite?.by ?? "", readOnly: !!invite });
-  const [height, heightF] = field(self ? "Your height, like 5'10\" or 178 cm"
-    : "Height, like 5'10\" or 178 cm, exactly as they will be scanned: same shoes, same hair. Barefoot is best. Stand against a wall, rest a book flat on the head, measure from the floor to the book");
+  const [full, fullF] = field(self ? "Your full name" : "Their full name", { autocomplete: self ? "name" : "off" });
+  const [creator, creatorF] = field("Who this is for (person or group)", { value: invite?.by ?? localStorage.getItem("epic-by") ?? "" });
+  // A wheel can't be filled in wrong. For a body the height sets the size of everything, so there it's typed exactly as measured.
+  const height = self ? h("select", {}, h("option", { value: "" }, "Choose"), HEIGHTS.map(([m, label]) => h("option", { value: m }, label))) : h("input", { type: "text", autocomplete: "off" });
+  const heightF = h("label", { class: "field" }, h("span", {}, self ? "Your height"
+    : "Height, like 5'10\" or 178 cm, exactly as they will be scanned: same shoes, same hair. Barefoot is best. Stand against a wall, rest a book flat on the head, measure from the floor to the book"), height);
   const [clothes, clothesF] = field("What they are wearing");
-  const [use, useF] = field("What this is for (which games)", self && invite ? { value: invite.use, readOnly: true } : {});
-  const [body, bodyC] = check("Scan my body");
+  const [use, useF] = field("What this is for (which games)", { value: invite?.use ?? localStorage.getItem("epic-use") ?? "" });
+  const [body, bodyC] = check("My body");
   const only = self && invite?.only === "faces";
-  const [face, faceC] = check("Scan my face");
-  const [voice, voiceC] = check("Record my voice");
-  const [ai, aiC] = check("Make an AI voice from my recordings");
+  const [face, faceC] = check("My face");
+  const [voice, voiceC] = check("Recordings of my voice");
+  const [ai, aiC] = check("An AI voice made from them");
   const [adult, adultC] = check("I am 18 or older");
-  const [full, fullF] = field("Your full name");
   const [guardian, guardianF] = field("Parent or guardian's full name");
   const signLabel = h("h2", {}, "Sign here");
   const pad = h("canvas", { class: "sign", width: 960, height: 450, "aria-label": "Signature" });
@@ -303,75 +352,120 @@ function consent(self) {
     if (!voice.checked) ai.checked = false;
     ai.disabled = !voice.checked;
     guardianF.hidden = self || adult.checked;
+    aiC.hidden = !voice.checked;
     signLabel.textContent = self || adult.checked ? "Sign here" : "Parent or guardian signs here";
   };
   [voice, adult].forEach((x) => x.addEventListener("change", sync));
   sync();
 
+  const tall = () => (self ? Number(height.value) || null : parseHeight(height.value));
+  const check1 = () => {
+    if (!full.value.trim()) throw new Error("Fill in the name.");
+    if (height.value.trim() && !tall()) throw new Error("Write the height like 5'10\" or 178 cm.");
+    if (!height.value.trim()) throw new Error(self ? "Choose your height." : "Fill in the height.");
+    if (self && !adult.checked) throw new Error("Scanning yourself is only for adults. Under 18, do it in person, with a parent there.");
+    if (!use.value.trim() || (self && !creator.value.trim())) throw new Error("Fill in who and what this is for.");
+  };
   const save = attempt(async () => {
-    if (points < 8) throw new Error("A signature is needed.");
-    const tall = parseHeight(height.value);
-    if (tall === null && height.value.trim()) throw new Error("Write the height like 5'10\" or 178 cm.");
+    if (![body, face, voice].some((x) => x.checked)) throw new Error(only ? "Turn on My face, so you agree to the photos." : "Turn on at least one part to agree to.");
+    if (points < 8) throw new Error("Sign in the white box.");
     const made = await api("POST", "people", JSON.stringify({
-      display_name: name.value, height_m: tall, self, creator_name: self ? creator.value : "", clothing_note: clothes.value, use_note: use.value,
-      subject_name: full.value, is_adult: adult.checked, guardian_name: adult.checked ? null : guardian.value,
+      display_name: full.value.trim().split(/\s+/)[0], height_m: tall(), self, creator_name: self ? creator.value : "", clothing_note: clothes.value, use_note: use.value,
+      subject_name: full.value.trim(), is_adult: adult.checked, guardian_name: adult.checked ? null : guardian.value,
       scopes: { body_likeness: body.checked, face_likeness: face.checked, voice_recording: voice.checked, voice_synthesis: ai.checked },
       statement_version: self ? `self-${CONSENT_VERSION}` : CONSENT_VERSION, statement_text: self ? SELF_CONSENT_TEXT : CONSENT_TEXT, device: /iPhone/.test(navigator.userAgent) ? "iPhone" : "browser",
       os_version: navigator.userAgent.match(/Version\/([\d.]+)/)?.[1] ?? "", signature_png: pad.toDataURL("image/png").split(",")[1],
     }));
-    if (only && face.checked) return expressions(await api("GET", `people/${made.id}`));
+    if (only && face.checked) return ready(await api("GET", `people/${made.id}`), "expressions");
     await person(made.id);
   });
 
-  menu(
-    ...(self
-      ? [h("h1", {}, "Scan yourself"), h("h2", {}, "About you"), nameF, heightF,
-        h("h2", {}, "What you agree to"), h("p", { class: "statement" }, SELF_CONSENT_TEXT), creatorF, useF, h("h2", {}, "You choose")]
-      : [h("h1", {}, "New person"), h("h2", {}, "You fill this in"), nameF, heightF, clothesF, useF,
-        h("h2", {}, "Now hand the phone to them"), h("p", { class: "statement" }, CONSENT_TEXT), bodyC]),
-    faceC, ...(only ? [] : [voiceC, aiC]), fullF, adultC, guardianF, signLabel, pad,
-    h("div", { class: "row" }, h("button", { class: "wide", onclick: wipe }, "Clear signature")),
-    h("button", { class: "go wide", onclick: save }, "Agree and start"),
-    h("button", { class: "wide", onclick: home }, "Cancel"),
-  );
+  // Two short screens. What was typed stays when going back and forth.
+  const about = () => menu(top(self ? "About you" : "New person", home), self ? steps(0, only) : null,
+    fullF, heightF, self ? null : clothesF, self && invite ? null : [self ? creatorF : null, useF], self ? adultC : null,
+    dock(h("button", { class: "go wide", onclick: attempt(async () => { check1(); agree(); }) }, "Next")));
+  const agree = () => {
+    menu(top(self ? "What you agree to" : "Hand them the phone", about), self ? steps(0, only) : null,
+      h("div", { class: "statement contract", tabIndex: 0 }, self ? SELF_CONSENT_TEXT : CONSENT_TEXT),
+      h("p", { class: "dim" }, self ? `For ${creator.value.trim()}: ${use.value.trim()}` : `They read and sign this themselves. For: ${use.value.trim()}`),
+      h("h2", {}, self ? "You choose" : "They choose"), h("div", { class: "glass rows" }, self ? null : bodyC, faceC, ...(only ? [] : [voiceC, aiC]), self ? null : adultC),
+      guardianF, h("div", { class: "signhead" }, signLabel, h("button", { class: "quiet", onclick: wipe }, "Clear")), pad,
+      h("button", { class: "go wide", onclick: save }, "Agree and start"));
+  };
+  about();
 }
+
+/** Where someone is on the way: sign, scan, send. */
+const steps = (at, faces) => h("ol", { class: "track", "aria-label": `Step ${at + 1} of 3` }, ["Sign", faces ? "Faces" : "Scan", "Send"].map((x, i) => h("li", { class: i < at ? "done" : i === at ? "now" : "" }, x)));
 
 // ---------- one person ----------
 
-const person = attempt(async (id) => {
-  const s = await api("GET", `people/${id}`);
-  const yes = s.scopes;
-  const portraits = PORTRAITS.filter(([p]) => (p.startsWith("face_") ? yes.face_likeness : yes.body_likeness && (yes.face_likeness || p === "back")));
-  const row = (n, title, note, ok, go) => h("button", { class: `item module m${n}`, disabled: !ok, onclick: go },
-    h("b", {}, `0${s.self ? Math.max(1, n - 2) : n}`), h("span", {}, title, h("small", {}, ok ? note : s.self ? "You left this off" : "They did not agree to this")), "›");
-  const count = (k) => s.done[k].length, verdict = headVerdict(s.done.head, s.self), faces = posePhotos(s.done.expressions).length;
-  const headNote = !count("head") ? (s.self ? "About a minute, front camera" : `${WALK_STEPS.length} photos, back camera`) : verdict.good ? "Good scan" : `Not good enough: ${verdict.problems.join(", ").toLowerCase()}`;
-  menu(
-    h("h1", {}, s.name),
-    s.self ? null : row(1, "Body scan", `${count("body")} of about 72 photos`, yes.body_likeness, () => orbit(s, "body")),
-    s.self ? row(2, "Face scan", headNote, yes.face_likeness, () => guided(s, "head"))
-      : row(2, "Head scan", PHONE ? headNote : `${count("head")} of about 45 photos`, yes.face_likeness, () => (PHONE ? around(s) : orbit(s, "head"))),
-    s.self ? null : row(3, "Portraits", `${count("portraits")} of ${portraits.length} photos`, portraits.length > 0, () => poses(s, "portraits", portraits)),
-    row(4, "Expressions", PHONE ? (faces ? `${faces} of ${POSE_STEPS.length} photos` : "2 minutes, front camera. Works without a face scan") : `${new Set(s.done.expressions.map((f) => f.pass)).size} of ${EXPRESSIONS.length} faces`, yes.face_likeness, () => (PHONE ? expressions(s) : poses(s, "expressions", EXPRESSIONS))),
-    row(5, "Voice script", `${Object.keys(s.voice.takes).length} of ${script.lines.length} lines`, yes.voice_recording, () => voiceScreen(s)),
-    PHONE ? saveButtons(s) : h("button", {
-      class: "go wide", onclick: busy(async () => {
-        const done = await api("POST", `people/${id}/finish`);
-        menu(h("h1", {}, "Saved on your PC"), h("p", {}, `${done.files} files, all checked, in:`), h("p", { class: "statement" }, done.folder),
-          h("button", { class: "go wide", onclick: home }, "Done"));
-      }),
-    }, "Finish and save"),
-    h("button", { class: "wide", onclick: home }, "Back"),
-    h("button", {
-      class: "wide", onclick: attempt(async () => {
-        const where = PHONE ? "this phone? If you haven't saved the file, the scan is gone for good. Files you saved stay" : "the PC? This can't be undone";
-        if (!await ask(`Delete ${s.self ? "your whole scan" : `everything of ${s.name}`} from ${where}.`, "Delete")) return;
-        await api("DELETE", `people/${id}`);
-        await home();
-      }),
-    }, s.self ? "Delete my scan" : "Delete this person"),
-  );
+/** Steps someone chose to leave out this time. */
+const skipped = new Set();
+
+/** Everything there is to do for this person, in order. Parts nobody agreed to aren't shown. */
+function partsOf(s) {
+  const yes = s.scopes, verdict = headVerdict(s.done.head, s.self), count = (k) => s.done[k].length;
+  // Alone, nobody can take these. The face scan covers them.
+  const portraits = s.self ? [] : PORTRAITS.filter(([p]) => (p.startsWith("face_") ? yes.face_likeness : yes.body_likeness && (yes.face_likeness || p === "back")));
+  const faces = PHONE ? posePhotos(s.done.expressions).length : new Set(s.done.expressions.map((f) => f.pass)).size, all = PHONE ? POSE_STEPS.length : EXPRESSIONS.length;
+  const lines = Object.keys(s.voice.takes).length, behindDone = s.done.head.some(isBehind), list = [];
+  if (yes.body_likeness) list.push({ id: "body", icon: "body", title: "Body scan", text: count("body") ? `${count("body")} of about 72 photos` : "90 seconds, back camera", done: count("body") >= 60, some: count("body"), go: () => orbit(s, "body") });
+  if (yes.face_likeness) {
+    const text = !count("head") ? (s.self ? "About a minute, front camera" : "About 2 minutes, back camera") : verdict.good ? "Good scan" : `Not perfect: ${verdict.problems.join(", ").toLowerCase()}`;
+    list.push({ id: "head", icon: "face", title: s.self ? "Face scan" : "Head scan", text: PHONE || !count("head") ? text : `${count("head")} of about 45 photos`, done: PHONE ? verdict.good : count("head") >= 40, some: count("head"),
+      go: () => (s.self ? (count("head") ? guided(s, "head") : ready(s, "head")) : PHONE ? around(s) : orbit(s, "head")) });
+    // The photos from behind have to be from the same sitting, or the light and the hair don't match.
+    if (s.self && verdict.good && (behindDone || sameSitting(s.done.head))) list.push({ id: "behind", icon: "turn", title: "Back of the head", text: behindDone ? "Done" : "40 seconds, the voice leads", done: behindDone, some: behindDone, go: behindDone ? null : () => behind(s) });
+  }
+  if (portraits.length) list.push({ id: "portraits", icon: "camera", title: "Portraits", text: `${count("portraits")} of ${portraits.length} photos`, done: count("portraits") >= portraits.length, some: count("portraits"), go: () => poses(s, "portraits", portraits) });
+  if (yes.face_likeness) list.push({ id: "expressions", icon: "smile", title: "Expressions", text: faces ? (faces >= all ? "Done" : `${faces} of ${all} photos`) : "Nine quick faces, 2 minutes", done: faces >= all, some: faces,
+    go: () => (!PHONE ? poses(s, "expressions", EXPRESSIONS) : faces || count("head") ? expressions(s) : ready(s, "expressions")) });
+  // Every line helps, so a few are enough to move on.
+  if (yes.voice_recording) list.push({ id: "voice", icon: "mic", title: "Voice", text: lines ? `${lines} of ${script.lines.length} lines` : "Read lines out loud, as many as you like", done: lines > 0, some: lines, go: () => voiceScreen(s) });
+  // An invite for only the expressions shows only those, unless there is already more.
+  return invite?.only === "faces" && s.self && !count("head") && yes.face_likeness ? list.filter((p) => p.id === "expressions" || p.some) : list;
+}
+
+/** One person's way through the scan. The big button is always the next thing to do. */
+const person = attempt(async (id, news) => {
+  const s = await api("GET", `people/${id}`), parts = partsOf(s), some = parts.some((p) => p.some);
+  const next = parts.find((p) => !p.done && !skipped.has(`${id} ${p.id}`)), back = invite || !PHONE ? home : peopleScreen;
+  const remove = attempt(async () => {
+    const where = PHONE ? `this phone? ${s.sent ? "Files you sent stay." : "You haven't sent it, so it's gone for good."}` : "the PC? This can't be undone";
+    if (!await ask(`Delete ${s.self ? "your whole scan" : `everything of ${s.name}`} from ${where}`, "Delete")) return;
+    await api("DELETE", `people/${id}`);
+    await back();
+  });
+  const label = { head: s.done.head.length ? "Finish the scan" : s.self ? "Start the face scan" : "Start the head scan", body: "Start the body scan", behind: "Add the back of your head", portraits: "Take the portraits", expressions: "Make the nine faces", voice: "Record your voice" };
+  const send = (main) => h("button", { class: main ? "go wide" : "wide", onclick: busy(() => (PHONE ? sendScreen(s) : finishOnPc(s))) }, !main ? "Send what I have" : PHONE ? sendLabel(s) : "Finish and save");
+  menu(top(s.self && invite ? "Your scan" : s.name, back, h("button", { class: "round", "aria-label": "More", onclick: () => sheet(
+    PHONE && !invite && some ? ["Full-quality backup to Files", attempt(() => saveScreen(s))] : null, [s.self ? "Delete my scan" : "Delete this person", remove, true]) }, icon("more"))),
+  s.self ? steps(next ? 1 : 2, parts.length === 1 && parts[0].id === "expressions") : null,
+  news ? h("p", { class: "news", role: "status" }, icon("check"), news) : null,
+  h("div", { class: "path" }, parts.map((p, i) => h("button", { class: `step${p.done ? " done" : ""}${p === next ? " now" : ""}`, disabled: !p.go, onclick: p.go },
+    h("i", { class: "node", "aria-hidden": "true" }, p.done ? icon("check") : String(i + 1)), h("span", {}, p.title, h("small", {}, p.text)), icon(p.icon)))),
+  s.sent && !next ? h("p", { class: "dim center" }, "Sent. If it didn't arrive, send it again.") : null,
+  dock(next ? h("button", { class: "go wide", onclick: next.go }, label[next.id]) : some ? send(true) : h("button", { class: "go wide", onclick: () => { for (const p of parts) skipped.delete(`${id} ${p.id}`); person(id); } }, "Start again"),
+    next && some ? h("div", { class: "pair" }, next.id === "head" ? null : h("button", { class: "quiet", onclick: () => { skipped.add(`${id} ${next.id}`); person(id); } }, "Skip this"), send(false)) : null));
 });
+
+const finishOnPc = async (s) => {
+  const done = await api("POST", `people/${s.id}/finish`);
+  menu(top("Saved on your PC"), h("p", {}, `${done.files} files, all checked, in:`), h("p", { class: "statement" }, done.folder), dock(h("button", { class: "go wide", onclick: home }, "Done")));
+};
+
+/** What to do before the camera opens. */
+function ready(s, section) {
+  const faces = section === "expressions";
+  menu(top("Get ready", () => person(s.id)), s.self ? steps(1, faces) : null,
+    note("sun", "Face a window. ", "Or a bright lamp. Light from the front, not from behind."),
+    note("glasses", "Glasses and hat off. ", "Hair behind your ears, collar open, no chain."),
+    note("phone", "Phone at eye level, close. ", "A bit more than a foot away. Lean it on something if you can."),
+    note("sound", "Sound and brightness up. ", faces ? "A voice names each face. Copy it strongly and hold it until the chime." : "A voice guides you and the photos take themselves. Move only your head."),
+    h("p", { class: "dim center" }, "Next, Safari asks for the camera. Tap Allow."),
+    dock(h("button", { class: "go wide", onclick: () => guided(s, section) }, "Open the camera")));
+}
 
 /** Runs a button's job once at a time, after every photo is stored. */
 const busy = (job) => attempt(async (e) => {
@@ -380,94 +474,97 @@ const busy = (job) => attempt(async (e) => {
   try { await outbox.empty(); await job(); } finally { button.disabled = false; }
 });
 
-/** One obvious way to save, the others behind a second button. */
-function saveButtons(s) {
-  const face = (main) => h("button", { class: main ? "go wide" : "wide", onclick: busy(() => faceScreen(s)) }, "Face file for Claude (one small file)");
-  const whole = (main) => h("button", { class: main ? "go wide" : "wide", onclick: busy(() => saveScreen(s)) }, s.self ? `Send everything to ${s.creator}` : "Save everything to a file");
-  const parts = () => h("button", { class: "wide", onclick: busy(() => saveScreen(s, true)) }, "Everything for Claude, in several files");
-  // Someone who was invited sends the scan to a person, not to Claude.
-  const some = s.done.head.length > 0, good = headVerdict(s.done.head, s.self).good, claude = some && good && !invite;
-  const poses = posePhotos(s.done.expressions).length ? expressionsButton(s, !some) : null;
-  const others = () => menu(h("h1", {}, "Other ways to save"),
-    h("p", {}, "These have everything: all photos, expressions and voice at full quality. A big scan comes out as several files."),
-    some && !good ? h("p", { class: "bad" }, "The head scan in it did not pass every check. The file says which.") : null,
-    claude || (some && !good) ? whole() : null, parts(), h("button", { class: "wide", onclick: () => person(s.id) }, "Back"));
-  // A scan that didn't pass can go too. The file says what is wrong with it.
-  if (some && !good) return [h("p", { class: "bad" }, "The head scan didn't pass every check. You can still send it as it is."), invite ? whole(true) : anyway(s), poses, h("button", { class: "wide", onclick: others }, "Other ways to save")];
-  return [poses && !some ? poses : claude ? face(true) : whole(true), some ? poses : poses ? whole(false) : null, !claude && some ? face() : null, h("button", { class: "wide", onclick: others }, "Other ways to save")];
+const sendLabel = (s) => `Send to ${s.self && s.creator && invite ? s.creator : "Claude"}`;
+
+/** Everything of a scan as files of at most 28.5 MB, because a chat with Claude takes up to 30. Made one at a time, to save memory. */
+async function* filesOf(s, progress) {
+  const limit = 28.5e6, rest = ["body", "portraits", "voice"].filter((k) => (k === "voice" ? Object.keys(s.voice.takes).length : s.done[k].length));
+  const file = (name, blob) => new File([blob], name, { type: "application/zip" });
+  for (const section of ["head", "expressions"]) {
+    if (!s.done[section].length) continue;
+    let made = null;
+    try { if (section === "head" || posePhotos(s.done.expressions).length) made = await store.faceFile(s.id, limit, progress, section); } catch { /* Then it goes in parts, below. */ }
+    if (made) yield file(made.name, made.blob);
+    else rest.push(section);
+  }
+  if (!rest.length) return;
+  const plan = await store.planExport(s.id, limit, rest);
+  while (!plan.done) { const { name, blob } = await plan.build(progress); yield file(name, blob); }
 }
 
-/** The same small file for a scan that didn't pass. Its verdict goes along in it. */
-const anyway = (s) => h("button", { class: "go wide", onclick: busy(() => faceScreen(s)) }, "Send it anyway (one small file)");
-
-const expressionsButton = (s, main) => h("button", { class: main ? "go wide" : "wide", onclick: busy(() => faceScreen(s, "expressions")) },
-  invite ? `Send only the expressions to ${s.creator}` : "Expressions file for Claude (one small file)");
-
-/** One small file with only the face photos or only the expressions, to send in a chat. */
-async function faceScreen(s, section = "head") {
-  const faces = section === "expressions";
-  const status = h("p", { role: "status" }, `Packing the ${faces ? "expressions" : "face photos"}. This can take a minute, keep this page open.`), bar = h("progress", { max: 1 }), actions = h("div", {});
-  let url, open = true;
-  menu(h("h1", {}, faces ? "Expressions file" : "Face file"), status, bar, actions,
-    h("p", { class: "dim" }, `Only the ${faces ? "expression" : "face"} photos and the signed consent are in it, no voice. The whole scan stays here at full quality. Share the file only with people who should have it.`),
-    h("button", { class: "wide", onclick: () => person(s.id) }, "Back"));
-  leave = () => { open = false; if (url) URL.revokeObjectURL(url); };
-  let made;
-  try { made = await store.faceFile(s.id, 28.5e6, (f) => { bar.value = f; }, section); } catch (e) { bar.hidden = true; status.textContent = e.message; return; }
-  if (!open) return;
-  bar.hidden = true;
-  url = URL.createObjectURL(made.blob);
-  status.textContent = `Ready: this is the only file. ${made.photos} photos, ${Math.max(1, Math.round(made.blob.size / 1e6))} MB.`;
-  const file = new File([made.blob], made.name, { type: "application/zip" }), sharing = navigator.canShare?.({ files: [file] });
-  actions.replaceChildren(...[
-    sharing ? h("button", { class: "go wide", onclick: attempt(async () => {
-      try { await navigator.share({ files: [file] }); } catch (e) { if (e.name !== "AbortError") throw e; }
-    }) }, "Save or send this file") : null,
-    h("a", { class: sharing ? "button wide" : "button go wide", href: url, download: made.name }, sharing ? "Download instead" : "Save this file"),
-  ].filter(Boolean));
+/** One button sends everything: the share sheet takes all files at once. Only a very long voice recording needs a second round. */
+async function sendScreen(s) {
+  const to = sendLabel(s), status = h("p", { class: "lead center", role: "status" }, "Packing your scan"), bar = h("progress", { max: 1, value: 0 }), action = dock();
+  let open = true, held = null, round = 0;
+  menu(top(to, () => person(s.id)), s.self ? steps(2, !s.done.head.length && s.done.expressions.length) : null, h("div", { class: "glass center packing" }, icon("send"), status, bar), 
+    h("p", { class: "dim center" }, `${invite ? `Choose ${s.creator} in Messages, or AirDrop if you're together.` : "Choose Claude, or Save to Files."} The photos and the signed agreement are in it, so send it to nobody else.`), action);
+  leave = () => { open = false; };
+  const files = filesOf(s, (f) => { bar.value = f; });
+  const finish = async () => {
+    await store.markSaved(s.id);
+    if (!open) return;
+    menu(h("div", { class: "corner" }, soundButton()), brand("Sent", null), h("p", { class: "lead" }, invite ? `That's it. ${s.creator} can build your character now.` : "That's it."),
+      h("p", { class: "dim center" }, "Check that it arrived. The scan also stays on this phone, in case you need to send it again."),
+      dock(h("button", { class: "go wide", onclick: home }, "Done"), h("button", { class: "quiet wide", onclick: () => person(s.id) }, "Back to the scan")));
+  };
+  const pack = async () => {
+    bar.hidden = false;
+    status.textContent = round ? "Packing the rest" : "Packing your scan";
+    action.replaceChildren();
+    const batch = held ? [held] : [];
+    let size = held?.size ?? 0, over = false;
+    held = null;
+    while (open) {
+      const { value, done } = await files.next();
+      if (done) { over = true; break; }
+      if (batch.length && size + value.size > 100e6) { held = value; break; }
+      batch.push(value);
+      size += value.size;
+    }
+    if (!open) return;
+    round += 1;
+    bar.hidden = true;
+    status.textContent = `${batch.length === 1 ? "1 file" : `${batch.length} files`}, ${Math.max(1, Math.round(size / 1e6))} MB. ${over ? "Ready to send." : "Then one more round."}`;
+    const send = attempt(async () => {
+      let shared = false;
+      if (navigator.canShare?.({ files: batch })) {
+        try { await navigator.share({ files: batch }); shared = true; } catch (e) { if (e.name === "AbortError") return; if (e.name === "NotAllowedError") throw new Error("That didn't open. Tap the button again."); }
+      }
+      if (!shared) for (const f of batch) { // Browsers that can't share files save them instead.
+        const url = URL.createObjectURL(f);
+        h("a", { href: url, download: f.name }).click();
+        setTimeout(() => URL.revokeObjectURL(url), 60_000);
+        await new Promise((ok) => setTimeout(ok, 400));
+      }
+      await (over ? finish() : pack());
+    });
+    action.replaceChildren(h("button", { class: "go wide", onclick: send }, round > 1 ? "Send the rest" : to));
+  };
+  try { await pack(); } catch (e) { bar.hidden = true; status.textContent = e.message; }
 }
 
-/** Turns a scan into one or more zip files for the Files app. */
-async function saveScreen(s, claude = false) {
-  // Smaller parts are easier to send in a message. A chat with Claude takes files up to 30 MB.
-  const plan = claude ? await store.planExport(s.id, 25e6, true) : await store.planExport(s.id, s.self ? 90e6 : 150e6);
-  const sends = s.self && !claude;
-  let made = 0;
-  const status = h("p", { role: "status" }), bar = h("progress", { max: 1 }), actions = h("div", {});
-  let url;
-  const free = () => { if (url) URL.revokeObjectURL(url); url = null; };
+/** Everything at full quality, for the Files app and the PC. */
+async function saveScreen(s) {
+  const plan = await store.planExport(s.id, 150e6);
+  const status = h("p", { role: "status" }), bar = h("progress", { max: 1 }), action = dock();
   const next = attempt(async () => {
-    free();
-    actions.replaceChildren();
+    action.replaceChildren();
     bar.hidden = false;
     status.textContent = "Packing. Keep this page open.";
-    const { name, blob, holds } = await plan.build((f) => { bar.value = f; });
+    const { name, blob } = await plan.build((f) => { bar.value = f; });
     bar.hidden = true;
-    url = URL.createObjectURL(blob);
-    made += 1;
-    const size = `${Math.max(1, Math.round(blob.size / 1e6))} MB`;
-    status.textContent = claude ? `File ${made} is ready: ${holds === "voice" ? "voice" : "photos"}, ${size}.${plan.done ? " This is the last one." : " More follow."}` : `${name} is ready (${size}).`;
-    const after = h("button", {
-      class: "wide", hidden: true, onclick: plan.done ? attempt(async () => { await store.markSaved(s.id); await (claude ? person(s.id) : home()); }) : next,
-    }, sends ? (plan.done ? "I sent it, done" : "I sent it, make the next part") : plan.done ? "It's in Files, I'm done" : claude ? "It's in Files, make the next file" : "It's in Files, make the next part");
-    // The share sheet lets the person pick the folder. Not every browser has it, so a plain download stays available.
-    const file = new File([blob], name, { type: "application/zip" }), sharing = navigator.canShare?.({ files: [file] });
-    actions.replaceChildren(...[
-      sharing ? h("button", { class: "go wide", onclick: attempt(async () => {
-        try { await navigator.share({ files: [file] }); after.hidden = false; } catch (e) { if (e.name !== "AbortError") throw e; }
-      }) }, sends ? "Send this file" : "Save this file") : null,
-      h("a", { class: sharing ? "button wide" : "button go wide", href: url, download: name, onclick: () => { after.hidden = false; } }, sharing ? "Download instead" : "Save this file"),
-      after,
-    ].filter(Boolean));
+    status.textContent = `${name} is ready (${Math.max(1, Math.round(blob.size / 1e6))} MB).${plan.done ? "" : " More follow."}`;
+    const file = new File([blob], name, { type: "application/zip" });
+    action.replaceChildren(h("button", { class: "go wide", onclick: attempt(async () => {
+      if (navigator.canShare?.({ files: [file] })) { try { await navigator.share({ files: [file] }); } catch (e) { if (e.name === "AbortError") return; throw e; } } else {
+        const url = URL.createObjectURL(file);
+        h("a", { href: url, download: name }).click();
+        setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      }
+      await (plan.done ? person(s.id, "Backup saved") : next());
+    }) }, "Save this file"));
   });
-  menu(h("h1", {}, claude ? "Everything, in parts" : s.self ? `Send to ${s.creator}` : "Save to a file"),
-    claude ? h("div", { class: "statement" }, h("b", {}, "For each file: "), "tap Save this file, choose Save to Files, then On My iPhone. When you have them all, attach them in the chat with Claude. Every photo keeps its full quality.")
-      : s.self ? h("div", { class: "statement" }, h("b", {}, "How to send it: "), `use AirDrop if you're together, or Messages if not. If the file is too big, save it to Files and share it from there with ${s.creator} only. This file has your face and voice in it, so never post it publicly.`)
-      : h("div", { class: "statement" }, h("b", {}, "Keep it private: "), "choose Save to Files, then On My iPhone. A folder under iCloud Drive gets uploaded to your own Apple account."),
-    status, bar, actions,
-    h("p", { class: "dim" }, "The scan also stays here until you delete it. The file isn't locked with a password, so only share it with people who should have it."),
-    h("button", { class: "wide", onclick: () => person(s.id) }, "Back"));
-  leave = free;
+  menu(top("Backup", () => person(s.id)), h("p", { class: "statement" }, "Choose Save to Files, then On My iPhone. A folder under iCloud Drive gets uploaded to your own Apple account. This is the whole scan at full quality, too big for a chat."), status, bar, action);
   await next();
 }
 
@@ -790,7 +887,7 @@ function orbit(s, section) {
   const manual = h("button", { class: "wide", hidden: true, onclick: () => shoot(null) }, "Take photo");
 
   show(
-    h("h1", {}, body ? "Body scan" : "Head scan"),
+    top(body ? "Body scan" : "Head scan", toSteps(s)),
     h("p", { class: "dim" }, body
       ? "They stand frozen: feet shoulder width apart, arms out about 45 degrees, fingers slightly spread. You circle them about 2 m away, with the circle on their belly button. Go around three times: knee height, chest height, then above their head pointing down. Try to finish in 90 seconds."
       : "They sit frozen and look at one spot. You circle about 50 cm away, with the circle on their nose. Go around three times: from below, level, then from above."),
@@ -805,7 +902,6 @@ function orbit(s, section) {
         await person(s.id);
       }),
     }, "Delete these photos and start over") : null,
-    h("button", { class: "wide", onclick: attempt(async () => { await outbox.empty(); await person(s.id); }) }, "Back"),
   );
   leave = () => {
     closed = true;
@@ -878,13 +974,12 @@ function poses(s, section, list) {
   const move = (by) => () => { current = Math.max(0, Math.min(list.length - 1, current + by)); refresh(); };
 
   show(
-    h("h1", {}, section === "portraits" ? "Portraits" : "Expressions"),
+    top(section === "portraits" ? "Portraits" : "Expressions", toSteps(s)),
     h("p", { class: "dim" }, section === "portraits"
       ? "Step back: about 2.5 m for whole body, 1 m for the head. Too close bends proportions."
       : "Fill most of the frame with the head from about 60 cm. Keep the head in the same place for all of them."),
     stage, info, warn, take, picker("Take it with the iPhone Camera", {}, (files) => files.forEach(send)),
     h("div", { class: "row" }, h("button", { onclick: move(-1) }, "Previous"), h("button", { onclick: move(1) }, "Next")),
-    h("button", { class: "wide", onclick: attempt(async () => { await outbox.empty(); await person(s.id); }) }, "Back"),
   );
   leave = () => { closed = true; outbox.listeners.delete(refresh); camera.close(); };
   refresh();
@@ -1221,11 +1316,11 @@ function around(s) {
   }
 
   show(
-    h("h1", {}, "Head scan"),
+    top("Head scan", toSteps(s)),
     setup,
     stage, info, warn, main, lamp, now, skip,
     clear, voiceButton(),
-    h("button", { class: "wide", onclick: attempt(async () => { await outbox.empty(); await person(s.id); }) }, "Back"), status,
+    status,
   );
   leave = () => {
     closed = true;
@@ -1259,21 +1354,14 @@ async function startOver(s) {
   return s.self ? guided(fresh, "head") : around(fresh);
 }
 
-/** How a finished scan turned out. */
+/** How a finished scan turned out. A good one goes straight on to the next step. */
 function verdictScreen(s, { good, over, problems }) {
+  if (good) return person(s.id, s.done.head.some(isBehind) ? "Got the back of your head too" : `Good scan. All ${s.done.head.length} photos are sharp`);
   const again = h("button", { class: "wide", onclick: attempt(async () => { if (await ask(`Delete these ${s.done.head.length} photos and start over?`, "Delete them")) await startOver(s); }) }, "Scan again from the start");
-  const fix = !good && !over && sameSitting(s.done.head) ? h("button", { class: "wide", onclick: () => (s.self ? guided(s, "head") : around(s)) }, "Take the missing photos") : null;
-  // The last photos have to be from the same sitting, or the light and the hair don't match.
-  const back = good && s.self && !s.done.head.some(isBehind) && sameSitting(s.done.head) ? [
-    h("button", { class: "wide", onclick: () => behind(s) }, "Add the back of your head (40 seconds)"),
-    h("p", { class: "dim" }, "Do it now, before you send the file. Otherwise the back of the head and the backs of the ears are a guess. The phone has to stand by itself.")] : null;
-  menu(h("h1", {}, good ? "Good scan" : "Not good enough yet"),
-    good ? h("p", {}, `All ${s.done.head.filter((f) => !isBehind(f)).length} photos passed: enough light, sharp, big enough, and the light stayed the same.${s.done.head.some(isBehind) ? " The ones from behind are saved too, but not checked." : ""}`)
-      : [h("p", {}, "The photos are saved. This is what's wrong with them:"), h("ul", {}, problems.map((x) => h("li", {}, x)))],
-    back,
-    good ? (invite ? null : h("button", { class: "go wide", onclick: busy(() => faceScreen(s)) }, "Face file for Claude (one small file)")) : invite ? null : anyway(s),
-    good ? h("button", { class: invite ? "go wide" : "wide", onclick: () => expressions(s) }, "Next: expressions (2 minutes)") : null,
-    fix, again, h("button", { class: "wide", onclick: () => person(s.id) }, "Back to the list"));
+  const fix = !over && sameSitting(s.done.head);
+  menu(top("Almost", () => person(s.id)), h("p", {}, "The photos are saved. This is what's wrong with them:"), h("ul", {}, problems.map((x) => h("li", {}, x))), again,
+    h("button", { class: "wide", onclick: busy(() => sendScreen(s)) }, "Send it anyway"),
+    fix ? dock(h("button", { class: "go wide", onclick: () => (s.self ? guided(s, "head") : around(s)) }, "Take the missing photos")) : null);
 }
 
 /** Nine quick faces, with or without a face scan. The person looks at the front camera, also when somebody else did their head scan. */
@@ -1284,24 +1372,21 @@ function expressions(s) {
 
 function expressionsDone(s) {
   const photos = posePhotos(s.done.expressions), weak = photos.filter((f) => f.reached === false || f.check?.flag).length;
-  menu(h("h1", {}, "Expressions done"),
-    h("p", {}, `${photos.length} photos are saved.${weak ? ` ${weak} of them came out weaker or less sharp than hoped. That's fine, the file says which.` : ""}`),
-    photos.length ? expressionsButton(s, true) : null,
+  menu(top("Expressions", () => person(s.id)),
+    h("p", {}, `All ${photos.length} photos are saved.${weak ? ` ${weak} of them came out weaker or less sharp than hoped. That's fine, the file says which.` : ""}`),
     h("button", { class: "wide", onclick: attempt(async () => {
       if (!await ask("Delete the expression photos and do them again?", "Delete them")) return;
       await api("DELETE", `people/${s.id}/photo/expressions/all`);
       guided(await api("GET", `people/${s.id}`), "expressions");
-    }) }, "Do them again"),
-    h("button", { class: "wide", onclick: () => person(s.id) }, "Back to the list"));
+    }) }, "Do them again"), dock(h("button", { class: "go wide", onclick: () => person(s.id) }, "Keep them")));
 }
 
 /** Half a scan from another time never fits the other half. */
 function restartScreen(s) {
-  menu(h("h1", {}, "Start over"),
+  menu(top("Start over", () => person(s.id)),
     h("p", {}, "A head scan has to be done in one go. After a break the light, the hair or the way they sit is different, and the photos no longer fit together."),
-    invite ? null : anyway(s),
-    h("button", { class: "wide", onclick: attempt(async () => { if (await ask("Delete the photos and start over?", "Delete them")) await startOver(s); }) }, `Delete ${s.done.head.length === 1 ? "the old photo" : `the ${s.done.head.length} old photos`} and start over`),
-    h("button", { class: "wide", onclick: () => person(s.id) }, "Back"));
+    h("button", { class: "wide", onclick: busy(() => sendScreen(s)) }, "Send it as it is"),
+    h("button", { class: "wide", onclick: attempt(async () => { if (await ask("Delete the photos and start over?", "Delete them")) await startOver(s); }) }, `Delete ${s.done.head.length === 1 ? "the old photo" : `the ${s.done.head.length} old photos`} and start over`));
 }
 
 function drawOval(canvas, video, lens, step, ok, wide) {
@@ -1368,7 +1453,7 @@ function guided(s, section) {
   const model = h("canvas", { class: "guide", "aria-hidden": "true" }), ring = h("canvas", { class: "ring", width: 520, height: 520, "aria-hidden": "true" });
   const arrow = h("div", { class: "arrow", "aria-hidden": "true" }), say = h("div", { class: "order", role: "status" }, "Getting ready");
   const stage = h("div", { class: "face" }, h("div", { class: "shape" }, model, arrow), say, h("div", { class: "mirrorbox" }, h("div", { class: "lens" }, video), ring));
-  const info = h("p", { class: "dim" }), warn = h("p", { class: "bad" });
+  const info = h("p", { class: "dim count" }), warn = h("p", { class: "bad" });
   const main = h("button", { class: "go wide", disabled: true, onclick: attempt(async () => (running ? stop() : lit ? begin() : checkLight())) }, "Start");
   const skip = h("button", { class: "wide", hidden: true, onclick: () => {
       const c = current();
@@ -1482,7 +1567,7 @@ function guided(s, section) {
     const fresh = await api("GET", `people/${s.id}`), verdict = headVerdict(fresh.done.head, true);
     if (faces || verdict.good) { cue.finished(); await cue.say(faces ? "All faces done" : "Good scan"); }
     if (closed) return;
-    return faces ? expressionsDone(fresh) : verdictScreen(fresh, verdict);
+    return faces ? person(s.id, "Nine faces done") : verdictScreen(fresh, verdict);
   });
 
   /** A photo that isn't good enough is never kept. Says why and tries again, and after three tries offers to move on. */
@@ -1723,13 +1808,10 @@ function guided(s, section) {
   }
 
   show(
-    h("h1", {}, faces ? "Expressions" : "Face scan"),
+    top(faces ? "Expressions" : "Face scan", toSteps(s)),
     flash.layer, stage, info, warn, main, flashButton, timer, skip,
-    h("p", { class: "dim" }, faces
-      ? "Copy the 3D head, as strongly as you can, and hold it until the chime. The photo takes itself. Turn the brightness all the way up and stay close. Stand the phone up at eye level, or hold it still, a bit more than a foot (35 cm) away. No glasses, hair out of the face. Beard and hair the same as in the face scan, if there is one."
-      : "The screen is your flash. Turn the brightness all the way up and stay close. Stand the phone up at eye level, or hold it still, a bit more than a foot (35 cm) away. Move only your head and copy the 3D head. Each photo takes itself: you hear a chime and the circle flashes green. No glasses, hat, hood or chain. Collar open so the neck shows, long hair behind your ears, mouth closed."),
-    clear, voiceButton(),
-    h("button", { class: "wide", onclick: attempt(async () => { await outbox.empty(); await person(s.id); }) }, "Back"),
+    h("p", { class: "dim center" }, faces ? "Copy the 3D head strongly and hold it until the chime." : "Move only your head and copy the 3D head. You hear a chime for each photo."),
+    h("div", { class: "setup" }, voiceButton(), clear),
     status,
   );
   document.body.className = "lamp";
@@ -1741,7 +1823,7 @@ function guided(s, section) {
     if (closed) return;
     main.disabled = false;
     if (current()) say.textContent = "Fit your face in the oval, then tap Start";
-    else { say.textContent = "All done"; main.textContent = "Back to the list"; main.replaceWith(h("button", { class: "go wide", onclick: () => person(s.id) }, "Back to the list")); }
+    else { say.textContent = "All done"; main.textContent = "Next"; main.replaceWith(h("button", { class: "go wide", onclick: () => person(s.id) }, "Next")); }
   }).catch((e) => { say.textContent = e.name === "NotAllowedError" ? "Camera access was refused. Reload the page and tap Allow." : e.message; });
 }
 
@@ -1802,10 +1884,10 @@ function behind(s) {
       if (!closed) { const fresh = await api("GET", `people/${s.id}`); verdictScreen(fresh, headVerdict(fresh.done.head, true)); }
     } finally { running = false; main.disabled = false; keepAwake(false); }
   }) }, "Start");
-  show(h("h1", {}, "Back of the head"), flash.layer,
+  show(top("Back of the head", toSteps(s)), flash.layer,
     h("div", { class: "face" }, say, h("div", { class: "mirrorbox" }, h("div", { class: "lens" }, video))), info,
     h("p", {}, "Stand the phone up at head height so it stays by itself, about 2 feet (60 cm) from you, with your whole head in the circle. Turn the sound up. The voice tells you when to turn, and a chime follows every photo. It takes about 40 seconds."),
-    main, h("button", { class: "wide", onclick: attempt(async () => { await outbox.empty(); await person(s.id); }) }, "Back"));
+    main);
   document.body.className = "lamp";
   leave = () => { closed = true; flash.close(); camera.close(); cue.close(); keepAwake(false); };
   camera.open(video, true).then(() => { if (!closed) { main.disabled = false; say.textContent = "Stand the phone up, then tap Start"; } })
@@ -1920,9 +2002,9 @@ function voiceScreen(s) {
         next.hidden = false;
       } finally { go.disabled = false; }
     }
-    show(h("h1", {}, "Check the room"),
+    show(top("Check the room", () => person(s.id)),
       h("p", {}, "Pick the quietest room, with carpet, curtains or clothes around. Turn off fans and AC. Hold the phone about 20 cm from the mouth, a little to one side. Then record five seconds of silence."),
-      status, go, next, h("button", { class: "wide", onclick: () => person(s.id) }, "Back"));
+      status, go, next);
     leave = finishLeave;
     closed = false; // Swapping between the two voice screens ran the old one's cleanup.
   }
@@ -1984,8 +2066,8 @@ function voiceScreen(s) {
       } finally { busy = false; draw(); }
     }
 
-    show(h("h1", {}, "Voice script"), bar, count, style, direction, text, h("div", { class: "meter" }, level), verdict, go,
-      h("div", { class: "row wide" }, prev, play, next), h("button", { class: "wide", onclick: () => person(s.id) }, "Back"));
+    show(top("Voice", () => person(s.id)), bar, count, style, direction, text, h("div", { class: "meter" }, level), verdict, go,
+      h("div", { class: "row wide" }, prev, play, next), h("p", { class: "dim center" }, "Stop whenever you like. Every line is saved."));
     leave = finishLeave;
     closed = false; // Swapping between the two voice screens ran the old one's cleanup.
     draw();
@@ -2002,8 +2084,7 @@ function lockScreen(lock) {
     localStorage.setItem("epic-lock", lock);
     await home();
   });
-  menu(h("header", { class: "brand" }, logo(),
-    h("h1", {}, "3D Capture Studio"), h("p", {}, "Private beta")),
+  menu(brand("3D Capture Studio", "Private beta"),
   h("form", { onsubmit: (e) => { e.preventDefault(); open(); } }, box, h("button", { class: "go wide" }, "Open")));
 }
 
@@ -2016,4 +2097,4 @@ if (PHONE) {
   if (!lock || localStorage.getItem("epic-lock") === lock) home();
   else lockScreen(lock);
 } else if (code) home();
-else menu(h("h1", {}, "3D Capture Studio"), h("p", {}, "Scan the QR code on your PC to open this page."));
+else menu(top("3D Capture Studio"), h("p", {}, "Scan the QR code on your PC to open this page."));

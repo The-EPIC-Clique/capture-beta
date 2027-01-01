@@ -115,10 +115,10 @@ const routes = {
   },
 
   async "GET people/:id"([id]) {
-    const { manifest, indexes } = await change(({ get }) => person(get, id), "readonly");
+    const { manifest, indexes, saved_at } = await change(({ get }) => person(get, id), "readonly");
     const frames = (s) => (indexes[s]?.frames ?? []).map((f) => ({ id: f.id, pass: f.pass, bin: f.bin, sharpness: f.sharpness, image_size: f.image_size, taken_at: f.taken_at, iso: f.iso, exposure_ms: f.exposure_ms, check: f.check, ...(f.view ? { view: f.view, reached: f.reached, shapes: f.shapes } : {}) }));
     return {
-      id, name: manifest.subject.display_name, self: manifest.capture_mode === "self", creator: manifest.consent.creator_name, scopes: manifest.consent.scopes,
+      id, sent: !!saved_at, name: manifest.subject.display_name, self: manifest.capture_mode === "self", creator: manifest.consent.creator_name, scopes: manifest.consent.scopes,
       done: { lens: indexes.head?.camera === "rear_telephoto" ? "telephoto" : "wide", body: frames("body"), head: frames("head"), expressions: frames("expressions"), portraits: (indexes.portraits?.shots ?? []).map((s) => s.id) },
       voice: {
         noise_floor_dbfs: indexes.voice?.noise_floor_dbfs ?? null,
@@ -232,10 +232,11 @@ export const markSaved = (id) => change(async ({ get, people }) => { const p = a
 
 /**
  * Plans the zip files for a person. Big scans are split so the phone never has to hold them whole.
- * With `small`, no file is ever bigger than partSize, and recordings don't share a file with photos.
+ * With a list of sections only those are packed, no file is ever bigger than partSize, and recordings don't share a file with photos.
  */
-export async function planExport(id, partSize, capped = false) {
-  const { manifest, indexes } = await change(({ get }) => person(get, id), "readonly");
+export async function planExport(id, partSize, only = null) {
+  const { manifest, indexes } = await change(({ get }) => person(get, id), "readonly"), capped = !!only;
+  for (const name of only ? [...Object.keys(indexes), ...Object.keys(manifest.sections)] : []) if (!only.includes(name)) { delete manifest.sections[name]; delete indexes[name]; }
   if (!Object.keys(manifest.sections).length) throw new Error("There is nothing to save yet.");
   const json = (x) => new TextEncoder().encode(JSON.stringify(x)).buffer;
   const small = new Map([["manifest.json", json(manifest)]]);
@@ -269,7 +270,7 @@ export async function planExport(id, partSize, capped = false) {
         if (!buffer) throw new Error(`${paths[next]} is missing on this phone, so the scan can't be saved whole.`);
         waiting = null;
         if (capped && holds && zip.size + buffer.byteLength + spare > partSize) { waiting = buffer; break; }
-        holds = voice ? "voice" : "photos";
+        if (!paths[next].startsWith("consent/")) holds = voice ? "voice" : "photos";
         await put(paths[next], buffer);
         next += 1;
         progress(next / paths.length);
@@ -279,7 +280,7 @@ export async function planExport(id, partSize, capped = false) {
         zip.add(`${id}/files.sha256`, new TextEncoder().encode(sums.map(([p, s]) => `${s}  ${p}\n`).join("")).buffer);
         finished = true;
       }
-      if (capped) return { name: `${id}_small_part${part}.zip`, blob: zip.blob(), holds };
+      if (capped) return { name: `${id}_rest_part${part}.zip`, blob: zip.blob(), holds };
       const only = finished && part === 1;
       return { name: only ? `${id}.zip` : `${id}_part${part}.zip`, blob: zip.blob() };
     },
